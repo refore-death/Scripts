@@ -1,0 +1,3459 @@
+print("[DevilX] v6.4 starting...")
+local function __devilx_main()
+--[[ =====================================================================
+  DevilX v6.4  |  Luau  |  Roblox / Delta (Android first)
+  Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
+  Menu: RightShift, or the draggable "D" bubble (touch).
+===================================================================== ]]
+
+local env = (getgenv and getgenv()) or _G
+
+-- 0. previous instance (v6 unload, v5 leftovers) -------------------------------
+-- DEVILX_* is the current name; KGAYS_* is what the earlier K-gays builds registered
+for _, k in ipairs({ "DEVILX_Unload", "KGAYS_Unload" }) do
+    if type(env[k]) == "function" then pcall(env[k]) end
+    env[k] = nil
+end
+for _, k in ipairs({ "DEVILX_UI", "KGAYS_UI", "KGAYS_FlyButtons", "KGAYS_Joystick" }) do
+    local o = env[k]
+    if typeof(o) == "Instance" then pcall(function() o:Destroy() end) end
+    env[k] = nil
+end
+for _, spec in ipairs({ { "ESP", "Destroy" }, { "ESP_EXT", "Stop" }, { "AIM", "Stop" }, { "MOVE", "StopAll" } }) do
+    local o = env[spec[1]]
+    if type(o) == "table" and type(o[spec[2]]) == "function" then pcall(o[spec[2]]) end
+    env[spec[1]] = nil
+end
+if type(env.JOY) == "table" and type(env.JOY.Show) == "function" then pcall(env.JOY.Show, false) end
+env.JOY, env.CONFIG, env.KGAYS_LOADED, env.KGAYS_PALETTE, env.KGAYS_applyAccent = nil, nil, nil, nil, nil
+
+-- 1. services -------------------------------------------------------------------
+local Players      = game:GetService("Players")
+local UIS          = game:GetService("UserInputService")
+local RunService   = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Lighting     = game:GetService("Lighting")
+local HttpService  = game:GetService("HttpService")
+local Stats        = game:GetService("Stats")
+local Workspace    = game:GetService("Workspace")
+local LP           = Players.LocalPlayer
+local PG           = LP:WaitForChild("PlayerGui")
+
+local VERSION     = "6.4"
+local CONFIG_FILE = "devilx_config.json"
+local LEGACY_CONFIG = "kgays_config.json"
+
+-- 2. maid: one place that knows how to tear everything down -------------------
+local Maid = {}
+Maid.__index = Maid
+function Maid.new() return setmetatable({ items = {} }, Maid) end
+function Maid:Add(x)
+    self.items[#self.items + 1] = x
+    return x
+end
+function Maid:Clean()
+    local items = self.items
+    self.items = {}
+    for i = #items, 1, -1 do
+        local x = items[i]
+        pcall(function()
+            local t = typeof(x)
+            if t == "RBXScriptConnection" then x:Disconnect()
+            elseif t == "Instance" then x:Destroy()
+            elseif t == "function" then x()
+            elseif x.Remove then x:Remove()
+            elseif x.Destroy then x:Destroy() end
+        end)
+    end
+end
+local Root = Maid.new()
+
+-- 3. flags: values, defaults, controls and a revision counter ------------------
+-- Rev goes up on every change; config tables are rebuilt only when Rev moved.
+local Flags, Defaults, Controls = {}, {}, {}
+local Rev = 0
+local Cache, CacheRev = {}, {}
+
+local function setFlag(k, v)
+    if Flags[k] ~= v then
+        Flags[k] = v
+        Rev = Rev + 1
+    end
+end
+
+local function cached(name, build)
+    if CacheRev[name] ~= Rev then
+        Cache[name] = build()
+        CacheRev[name] = Rev
+    end
+    return Cache[name]
+end
+
+-- 4. capabilities of this executor ---------------------------------------------
+local CAP = {}
+CAP.drawing = pcall(function()
+    local d = Drawing.new("Line")
+    d.Visible = false
+    if d.Remove then d:Remove() elseif d.Destroy then d:Destroy() end
+end)
+CAP.mouse = type(mousemoverel) == "function"
+CAP.hui   = type(gethui) == "function"
+CAP.files = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+CAP.vim   = pcall(function() return game:GetService("VirtualInputManager") end)
+
+-- 5. small helpers -----------------------------------------------------------------
+local function hexToColor(h)
+    local s = tostring(h or ""):gsub("^#", "")
+    local n = tonumber(s, 16)
+    if not n or #s ~= 6 then n = 0xFFFFFF end
+    return Color3.fromRGB(math.floor(n / 65536) % 256, math.floor(n / 256) % 256, n % 256)
+end
+
+local function colorToHex(c)
+    return string.format("#%02X%02X%02X",
+        math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end
+
+local function protectedParent()
+    if CAP.hui then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then return cg end
+    return PG
+end
+
+local function isTeammate(plr)
+    return LP.Team ~= nil and plr.Team == LP.Team
+end
+
+-- 6. theme ---------------------------------------------------------------------------
+local function pickFont(name, fallback)
+    local ok, f = pcall(function() return Enum.Font[name] end)
+    return (ok and f) or fallback
+end
+local FONT   = pickFont("BuilderSansMedium", Enum.Font.GothamMedium)
+local FONT_B = pickFont("BuilderSansBold", Enum.Font.GothamBold)
+local FONT_L = pickFont("Michroma", Enum.Font.GothamBlack)
+
+local WHITE = Color3.new(1, 1, 1)
+local T = {
+    ink     = Color3.fromRGB(19, 11, 18),
+    rail    = Color3.fromRGB(28, 15, 25),
+    panel   = Color3.fromRGB(31, 19, 30),
+    row     = Color3.fromRGB(46, 28, 42),
+    rowHi   = Color3.fromRGB(63, 37, 55),
+    line    = Color3.fromRGB(91, 50, 71),
+    text    = Color3.fromRGB(250, 238, 242),
+    dim     = Color3.fromRGB(174, 141, 159),
+    off     = Color3.fromRGB(80, 52, 70),
+    good    = Color3.fromRGB(96, 220, 160),
+    bad     = Color3.fromRGB(255, 112, 112),
+    accent  = Color3.fromRGB(255, 56, 92),
+    accent2 = Color3.fromRGB(255, 122, 66),
+}
+
+local AccentFns = {}
+local function onAccent(fn)
+    AccentFns[#AccentFns + 1] = fn
+    fn(T.accent, T.accent2)
+end
+local function setAccent(c)
+    T.accent = c
+    local h, s, v = c:ToHSV()
+    T.accent2 = Color3.fromHSV((h + 0.08) % 1, math.clamp(s * 0.9, 0, 1), math.clamp(v + 0.05, 0, 1))
+    for i = 1, #AccentFns do AccentFns[i](T.accent, T.accent2) end
+end
+
+-- 7. ui primitives -----------------------------------------------------------------
+local function make(class, props, parent)
+    local o = Instance.new(class)
+    if props then
+        for k, v in pairs(props) do o[k] = v end
+    end
+    if parent then o.Parent = parent end
+    return o
+end
+local function round(o, r)
+    return make("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o)
+end
+local function outline(o, color, thickness, transparency)
+    return make("UIStroke", {
+        Color = color or T.line, Thickness = thickness or 1, Transparency = transparency or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, o)
+end
+local function pad(o, l, t, r, b)
+    return make("UIPadding", {
+        PaddingLeft = UDim.new(0, l or 0), PaddingTop = UDim.new(0, t or 0),
+        PaddingRight = UDim.new(0, r or 0), PaddingBottom = UDim.new(0, b or 0),
+    }, o)
+end
+local function tween(o, t, props)
+    TweenService:Create(o, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+local function label(parent, text, size, color, font, align)
+    return make("TextLabel", {
+        BackgroundTransparency = 1, Text = text, TextSize = size or 13, TextColor3 = color or T.text,
+        Font = font or FONT, TextXAlignment = align or Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, Size = UDim2.fromScale(1, 1),
+    }, parent)
+end
+local function gradient(parent, rotation)
+    local g = make("UIGradient", { Rotation = rotation or 0 }, parent)
+    onAccent(function(a, b) g.Color = ColorSequence.new(a, b) end)
+    return g
+end
+
+-- 8. gui root + drag system --------------------------------------------------------------
+local GUI = make("ScreenGui", {
+    Name = "DEVILX_UI", ResetOnSpawn = false, IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999,
+}, PG)
+Root:Add(GUI)
+env.DEVILX_UI = GUI
+
+-- one global InputChanged/InputEnded pair serves every slider, picker and handle
+local ActiveDrag
+local function endDrag()
+    local d = ActiveDrag
+    if not d then return end
+    ActiveDrag = nil
+    if d.scroller then d.scroller.ScrollingEnabled = true end
+    if d.onEnd then pcall(d.onEnd) end
+end
+Root:Add(UIS.InputChanged:Connect(function(i)
+    local d = ActiveDrag
+    if not d then return end
+    if i == d.input
+        or (i.UserInputType == Enum.UserInputType.MouseMovement
+            and d.input.UserInputType == Enum.UserInputType.MouseButton1) then
+        d.onMove(i.Position)
+    end
+end))
+Root:Add(UIS.InputEnded:Connect(function(i)
+    local d = ActiveDrag
+    if not d then return end
+    if i == d.input
+        or (i.UserInputType == Enum.UserInputType.MouseButton1
+            and d.input.UserInputType == Enum.UserInputType.MouseButton1) then
+        endDrag()
+    end
+end))
+local function makeDraggable(obj, onMove, scroller, onBegin, onEnd)
+    Root:Add(obj.InputBegan:Connect(function(i)
+        local t = i.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+            endDrag()
+            ActiveDrag = { input = i, onMove = onMove, scroller = scroller, onEnd = onEnd }
+            if scroller then scroller.ScrollingEnabled = false end
+            if onBegin then onBegin(i.Position) end
+            onMove(i.Position)
+        end
+    end))
+end
+
+-- 9. toasts ----------------------------------------------------------------------------
+local ToastHost = make("Frame", {
+    Name = "Toasts", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 14),
+    Size = UDim2.fromOffset(250, 0), AutomaticSize = Enum.AutomaticSize.Y,
+    BackgroundTransparency = 1, ZIndex = 100,
+}, GUI)
+make("UIListLayout", {
+    Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+    HorizontalAlignment = Enum.HorizontalAlignment.Center,
+}, ToastHost)
+
+local function notify(title, text, kind, dur)
+    local col = (kind == "good" and T.good) or (kind == "bad" and T.bad) or (kind == "off" and T.dim) or T.accent
+    local f = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), BackgroundColor3 = T.ink, BackgroundTransparency = 0.04,
+        BorderSizePixel = 0, ClipsDescendants = true,
+    }, ToastHost)
+    round(f, 10); outline(f, T.line, 1, 0.1)
+    local bar = make("Frame", {
+        Position = UDim2.fromOffset(8, 8), Size = UDim2.fromOffset(3, 30),
+        BackgroundColor3 = col, BorderSizePixel = 0,
+    }, f)
+    round(bar, 2)
+    local a = label(f, title, 13, T.text, FONT_B)
+    a.Position = UDim2.fromOffset(20, 7); a.Size = UDim2.new(1, -30, 0, 16)
+    local b = label(f, text or "", 11, T.dim, FONT)
+    b.Position = UDim2.fromOffset(20, 24); b.Size = UDim2.new(1, -30, 0, 14)
+    tween(f, 0.18, { Size = UDim2.new(1, 0, 0, 46) })
+    task.delay(dur or 2.2, function()
+        if not f.Parent then return end
+        tween(f, 0.16, { Size = UDim2.new(1, 0, 0, 0) })
+        task.wait(0.18)
+        pcall(function() f:Destroy() end)
+    end)
+end
+
+-- 10. window -----------------------------------------------------------------------------
+local WIN_W, WIN_H = 600, 360
+local Window = make("Frame", {
+    Name = "Window", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(WIN_W, WIN_H), BackgroundColor3 = T.ink, BackgroundTransparency = 0.03,
+    BorderSizePixel = 0, ClipsDescendants = true, Visible = false,
+}, GUI)
+round(Window, 16)
+do  -- plum backdrop and a slowly turning ember border
+    Window.BackgroundColor3 = WHITE
+    make("UIGradient", {
+        Rotation = 115,
+        Color = ColorSequence.new(Color3.fromRGB(42, 17, 33), Color3.fromRGB(15, 9, 16)),
+    }, Window)
+    local edge = outline(Window, WHITE, 2, 0)
+    local g = make("UIGradient", {}, edge)
+    onAccent(function(a, b)
+        g.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, a), ColorSequenceKeypoint.new(0.35, T.line),
+            ColorSequenceKeypoint.new(0.65, T.line), ColorSequenceKeypoint.new(1, b),
+        })
+    end)
+    TweenService:Create(g, TweenInfo.new(6, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1),
+        { Rotation = 360 }):Play()
+end
+
+-- rounded square with two horns, used by the header and the launcher
+local function devilMark(parent, size, lift)
+    for _, side in ipairs({ -1, 1 }) do
+        local horn = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, side * size * 0.3, 0, size * (lift or 0.1)),
+            Size = UDim2.fromOffset(size * 0.24, size * 0.56), Rotation = side * 34,
+            BackgroundColor3 = WHITE, BorderSizePixel = 0,
+        }, parent)
+        round(horn, size)
+        onAccent(function(a, b) horn.BackgroundColor3 = side < 0 and a or b end)
+    end
+end
+
+local Scale = make("UIScale", { Scale = 1 }, Window)
+local animVal = make("NumberValue", { Value = 0.9 }, GUI)
+local fit, lastVP = 1, nil
+local function applyScale() Scale.Scale = fit * animVal.Value end
+Root:Add(animVal.Changed:Connect(applyScale))
+local function fitWindow()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    if vp == lastVP then return end
+    lastVP = vp
+    fit = math.clamp(math.min((vp.X - 24) / WIN_W, (vp.Y - 24) / WIN_H), 0.45, 1)
+    applyScale()
+end
+fitWindow()
+
+local TitleBar = make("Frame", { Size = UDim2.new(1, 0, 0, 50), BackgroundTransparency = 1, Active = true }, Window)
+do
+    local mark = make("Frame", {
+        Position = UDim2.fromOffset(14, 11), Size = UDim2.fromOffset(30, 30), BackgroundTransparency = 1,
+    }, TitleBar)
+    devilMark(mark, 30)
+    local face = make("Frame", {
+        Position = UDim2.fromOffset(2, 5), Size = UDim2.fromOffset(26, 26),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, mark)
+    round(face, 9); gradient(face, 45)
+    label(face, "D", 12, WHITE, FONT_L, Enum.TextXAlignment.Center)
+
+    local name = label(TitleBar, "DEVILX", 16, WHITE, FONT_L)
+    name.Position = UDim2.fromOffset(54, 9); name.Size = UDim2.fromOffset(150, 22)
+    gradient(name)
+    local ver = label(TitleBar, "version " .. VERSION, 10, T.dim, FONT)
+    ver.Position = UDim2.fromOffset(54, 31); ver.Size = UDim2.fromOffset(150, 12)
+
+    local line = make("Frame", {
+        Position = UDim2.new(0, 10, 1, -1), Size = UDim2.new(1, -20, 0, 1),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, TitleBar)
+    local g = gradient(line)
+    g.Transparency = NumberSequence.new(0, 1)
+end
+
+local function winButton(text, xOff)
+    local b = make("TextButton", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xOff, 0.5, 0), Size = UDim2.fromOffset(30, 30),
+        BackgroundColor3 = T.row, Text = text, Font = FONT_B, TextSize = 14, TextColor3 = T.text,
+        AutoButtonColor = false, BorderSizePixel = 0,
+    }, TitleBar)
+    round(b, 14)
+    Root:Add(b.MouseEnter:Connect(function() tween(b, 0.1, { BackgroundColor3 = T.rowHi }) end))
+    Root:Add(b.MouseLeave:Connect(function() tween(b, 0.12, { BackgroundColor3 = T.row }) end))
+    return b
+end
+local CloseBtn = winButton("×", -12)
+local MinBtn   = winButton("–", -48)
+
+local MenuOpen, Minimized = false, false
+local function setMenu(open)
+    MenuOpen = open
+    if open then
+        Window.Visible = true
+        tween(animVal, 0.18, { Value = 1 })
+    else
+        local tw = TweenService:Create(animVal, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Value = 0.9 })
+        tw.Completed:Connect(function()
+            if not MenuOpen then Window.Visible = false end
+        end)
+        tw:Play()
+    end
+end
+Root:Add(CloseBtn.Activated:Connect(function() setMenu(false) end))
+Root:Add(MinBtn.Activated:Connect(function()
+    Minimized = not Minimized
+    tween(Window, 0.18, { Size = UDim2.fromOffset(WIN_W, Minimized and 50 or WIN_H) })
+end))
+
+do
+    local o, p0
+    makeDraggable(TitleBar, function(pos)
+        local d = Vector2.new(pos.X, pos.Y) - o
+        Window.Position = UDim2.new(p0.X.Scale, p0.X.Offset + d.X, p0.Y.Scale, p0.Y.Offset + d.Y)
+    end, nil, function(pos)
+        o = Vector2.new(pos.X, pos.Y)
+        p0 = Window.Position
+    end)
+end
+
+-- rail (tabs) and content ------------------------------------------------------------------
+local Rail = make("Frame", {
+    Position = UDim2.fromOffset(8, 56), Size = UDim2.fromOffset(116, WIN_H - 64),
+    BackgroundColor3 = T.rail, BorderSizePixel = 0,
+}, Window)
+round(Rail, 12)
+local RailList = make("Frame", {
+    Position = UDim2.fromOffset(4, 4), Size = UDim2.new(1, -8, 1, -8), BackgroundTransparency = 1,
+}, Rail)
+make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, RailList)
+
+local Content = make("Frame", {
+    Position = UDim2.fromOffset(130, 56), Size = UDim2.fromOffset(WIN_W - 138, WIN_H - 64),
+    BackgroundColor3 = T.panel, BackgroundTransparency = 0.2, BorderSizePixel = 0, ClipsDescendants = true,
+}, Window)
+round(Content, 12); outline(Content, T.line, 1, 0.55)
+
+-- tab icons are drawn from frames: no emoji, no font glyphs, tinted like text
+local function drawIcon(parent, kind)
+    local box = make("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0),
+        Size = UDim2.fromOffset(18, 18), BackgroundTransparency = 1,
+    }, parent)
+    local ico = { fills = {}, strokes = {} }
+    local function rect(x, y, w, h, r)
+        local f = make("Frame", {
+            Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h),
+            BackgroundColor3 = T.dim, BorderSizePixel = 0,
+        }, box)
+        round(f, r or 1)
+        ico.fills[#ico.fills + 1] = f
+    end
+    local function ring(x, y, w, h, r)
+        local f = make("Frame", {
+            Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h),
+            BackgroundTransparency = 1, BorderSizePixel = 0,
+        }, box)
+        round(f, r)
+        ico.strokes[#ico.strokes + 1] = outline(f, T.dim, 2, 0)
+    end
+    if kind == "main" then
+        rect(1, 1, 7, 7, 2); rect(10, 1, 7, 7, 2); rect(1, 10, 7, 7, 2); rect(10, 10, 7, 7, 2)
+    elseif kind == "aim" then
+        ring(1, 1, 16, 16, 8); rect(7, 7, 4, 4, 2)
+    elseif kind == "esp" then
+        ring(1, 1, 16, 16, 4); rect(6, 5, 6, 8, 2)
+    elseif kind == "world" then
+        ring(1, 1, 16, 16, 8); rect(8, 2, 2, 14, 1); rect(2, 8, 14, 2, 1)
+    elseif kind == "bots" then
+        rect(5, 0, 8, 8, 4); rect(2, 10, 14, 8, 3)
+    elseif kind == "tp" then
+        ring(5, 1, 8, 8, 4); rect(8, 10, 2, 5, 1); rect(4, 16, 10, 2, 1)
+    elseif kind == "move" then
+        rect(1, 2, 9, 3, 1); rect(1, 7, 16, 3, 1); rect(1, 12, 9, 3, 1)
+    else
+        rect(1, 3, 16, 2, 1); rect(1, 8, 16, 2, 1); rect(1, 13, 16, 2, 1)
+        rect(10, 1, 4, 6, 2); rect(4, 6, 4, 6, 2); rect(11, 11, 4, 6, 2)
+    end
+    return ico
+end
+local function tintIcon(ico, col)
+    for _, f in ipairs(ico.fills) do f.BackgroundColor3 = col end
+    for _, st in ipairs(ico.strokes) do st.Color = col end
+end
+
+local Tabs, TabCount, ActiveTab = {}, 0, nil
+local function tabLook(t, on)
+    tween(t.btn, 0.15, { BackgroundTransparency = on and 0 or 1 })
+    t.btn.BackgroundColor3 = on and WHITE or T.row
+    t.grad.Enabled = on
+    tintIcon(t.icon, on and WHITE or T.dim)
+    t.text.TextColor3 = on and WHITE or T.dim
+end
+local function selectTab(name)
+    if ActiveTab == name or not Tabs[name] then return end
+    local old = Tabs[ActiveTab]
+    if old then
+        old.page.Visible = false
+        tabLook(old, false)
+    end
+    ActiveTab = name
+    local t = Tabs[name]
+    t.page.Position = UDim2.fromOffset(20, 6)
+    t.page.Visible = true
+    tween(t.page, 0.18, { Position = UDim2.fromOffset(6, 6) })
+    tabLook(t, true)
+end
+local function addTab(name, icon)
+    TabCount = TabCount + 1
+    local btn = make("TextButton", {
+        Name = name, Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = T.row, BackgroundTransparency = 1,
+        Text = "", AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = TabCount,
+    }, RailList)
+    round(btn, 9)
+    local bg = gradient(btn)
+    bg.Enabled = false
+    local ic = drawIcon(btn, icon)
+    local tx = label(btn, name, 12, T.dim, FONT_B)
+    tx.Position = UDim2.fromOffset(36, 0); tx.Size = UDim2.new(1, -40, 1, 0)
+
+    local page = make("ScrollingFrame", {
+        Name = name .. "Page", Position = UDim2.fromOffset(6, 6), Size = UDim2.new(1, -12, 1, -12),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+    }, Content)
+    onAccent(function(a) page.ScrollBarImageColor3 = a end)
+    make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    pad(page, 2, 2, 8, 8)
+
+    Tabs[name] = { btn = btn, icon = ic, text = tx, grad = bg, page = page }
+    Root:Add(btn.Activated:Connect(function() selectTab(name) end))
+    if not ActiveTab then selectTab(name) end
+    return page
+end
+
+-- launcher bubble: the only way to reopen the menu on a phone ----------------------------------
+local Launcher = make("TextButton", {
+    Name = "Launcher", AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 14, 0.5, 0),
+    Size = UDim2.fromOffset(46, 46), BackgroundColor3 = WHITE, Text = "", AutoButtonColor = false,
+    BorderSizePixel = 0,
+}, GUI)
+devilMark(Launcher, 46, -0.06)
+round(Launcher, 16); gradient(Launcher, 45); outline(Launcher, WHITE, 1.5, 0.55)
+label(Launcher, "D", 17, WHITE, FONT_L, Enum.TextXAlignment.Center).ZIndex = 2
+do
+    local o, p0, moved
+    makeDraggable(Launcher, function(pos)
+        local d = Vector2.new(pos.X, pos.Y) - o
+        if d.Magnitude > 6 then moved = true end
+        if moved then
+            Launcher.Position = UDim2.new(p0.X.Scale, p0.X.Offset + d.X, p0.Y.Scale, p0.Y.Offset + d.Y)
+        end
+    end, nil, function(pos)
+        o = Vector2.new(pos.X, pos.Y)
+        p0 = Launcher.Position
+        moved = false
+    end, function()
+        if not moved then setMenu(not MenuOpen) end
+    end)
+end
+Root:Add(UIS.InputBegan:Connect(function(i, gp)
+    if not gp and i.KeyCode == Enum.KeyCode.RightShift then setMenu(not MenuOpen) end
+end))
+
+-- 11. controls ---------------------------------------------------------------------------------
+-- A flag may have several views (e.g. a master toggle on Main and on its own tab).
+local PageN = {}
+local function nextOrder(page)
+    PageN[page] = (PageN[page] or 0) + 1
+    return PageN[page]
+end
+
+local function register(flag, default, apply, cb, norm)
+    local c = Controls[flag]
+    if not c then
+        c = { views = {}, cb = cb, norm = norm }
+        Controls[flag] = c
+        Defaults[flag] = default
+        Flags[flag] = default
+    end
+    c.cb = c.cb or cb
+    c.views[#c.views + 1] = apply
+    apply(Flags[flag])
+    return c
+end
+
+local function setControl(flag, v, silent)
+    local c = Controls[flag]
+    if c and c.norm then v = c.norm(v) end
+    setFlag(flag, v)
+    if not c then return end
+    for i = 1, #c.views do c.views[i](v) end
+    if not silent and c.cb then
+        local ok, err = pcall(c.cb, v)
+        if not ok then warn("[DevilX] " .. flag .. ": " .. tostring(err)) end
+    end
+end
+
+local function newRow(page, height)
+    local f = make("Frame", {
+        Size = UDim2.new(1, 0, 0, height), BackgroundColor3 = T.row, BorderSizePixel = 0,
+        LayoutOrder = nextOrder(page),
+    }, page)
+    round(f, 10); outline(f, T.line, 1, 0.65)
+    return f
+end
+local function rowLabel(f, text, reserve)
+    local l = label(f, text, 13, T.text)
+    l.Position = UDim2.fromOffset(12, 0)
+    l.Size = UDim2.new(1, -(reserve or 70), 1, 0)
+    return l
+end
+local function hoverable(btn, target)
+    Root:Add(btn.MouseEnter:Connect(function() tween(target, 0.1, { BackgroundColor3 = T.rowHi }) end))
+    Root:Add(btn.MouseLeave:Connect(function() tween(target, 0.12, { BackgroundColor3 = T.row }) end))
+end
+
+local function Section(page, text)
+    local f = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = nextOrder(page),
+    }, page)
+    local dot = make("Frame", {
+        Position = UDim2.fromOffset(4, 7), Size = UDim2.fromOffset(3, 12),
+        BackgroundColor3 = T.accent, BorderSizePixel = 0,
+    }, f)
+    round(dot, 2)
+    onAccent(function(a) dot.BackgroundColor3 = a end)
+    local l = label(f, text, 13, T.text, FONT_B)
+    l.Position = UDim2.fromOffset(14, 0); l.Size = UDim2.new(1, -14, 1, 0)
+    local line = make("Frame", {
+        Position = UDim2.new(0, 4, 1, -2), Size = UDim2.new(1, -8, 0, 1),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, f)
+    local g = gradient(line)
+    g.Transparency = NumberSequence.new(0.35, 1)
+end
+
+local function Label(page, text)
+    local l = label(page, text, 11, T.dim, FONT)
+    l.Size = UDim2.new(1, 0, 0, 0)
+    l.AutomaticSize = Enum.AutomaticSize.Y
+    l.TextWrapped = true
+    l.TextTruncate = Enum.TextTruncate.None
+    l.LayoutOrder = nextOrder(page)
+    pad(l, 6, 2, 6, 2)
+    return l
+end
+
+local function Toggle(page, name, flag, default, cb)
+    default = default == true
+    local f = newRow(page, 36)
+    rowLabel(f, name, 70)
+    local track = make("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(40, 22),
+        BackgroundColor3 = T.off, BorderSizePixel = 0,
+    }, f)
+    round(track, 11)
+    local tg = gradient(track)
+    tg.Enabled = false
+    local knob = make("Frame", {
+        Position = UDim2.fromOffset(3, 3), Size = UDim2.fromOffset(16, 16),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, track)
+    round(knob, 8)
+    local btn = make("TextButton", {
+        Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+    }, f)
+    local function visual(on)
+        tg.Enabled = on
+        tween(track, 0.14, { BackgroundColor3 = on and WHITE or T.off })
+        tween(knob, 0.14, { Position = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3) })
+    end
+    register(flag, default, visual, cb)
+    hoverable(btn, f)
+    Root:Add(btn.Activated:Connect(function() setControl(flag, not Flags[flag]) end))
+end
+
+local function Slider(page, name, flag, min, max, default, step, suffix, cb)
+    step = step or 1
+    local dec = step >= 1 and 0 or math.min(3, math.ceil(-math.log10(step) - 1e-9))
+    local function norm(v)
+        v = tonumber(v) or default
+        v = math.clamp(v, min, max)
+        v = math.floor((v - min) / step + 0.5) * step + min
+        v = math.min(v, max)
+        return tonumber(string.format("%." .. dec .. "f", v))
+    end
+    local f = newRow(page, 46)
+    local l = label(f, name, 13, T.text)
+    l.Position = UDim2.fromOffset(12, 4); l.Size = UDim2.new(1, -100, 0, 20)
+    local val = label(f, "", 12, T.accent, FONT_B, Enum.TextXAlignment.Right)
+    val.Position = UDim2.new(1, -92, 0, 4); val.Size = UDim2.fromOffset(80, 20)
+    onAccent(function(a) val.TextColor3 = a end)
+    local bar = make("Frame", {
+        Position = UDim2.new(0, 14, 0, 32), Size = UDim2.new(1, -28, 0, 6),
+        BackgroundColor3 = T.off, BorderSizePixel = 0,
+    }, f)
+    round(bar, 3)
+    local fill = make("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, bar)
+    round(fill, 3); gradient(fill)
+    local thumb = make("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(14, 14),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0, ZIndex = 2,
+    }, bar)
+    round(thumb, 7); outline(thumb, T.ink, 2, 0)
+    local hit = make("TextButton", {
+        Position = UDim2.fromOffset(0, 22), Size = UDim2.new(1, 0, 0, 24),
+        BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+    }, f)
+    local function visual(v)
+        local rel = (v - min) / (max - min)
+        fill.Size = UDim2.new(rel, 0, 1, 0)
+        thumb.Position = UDim2.new(rel, 0, 0.5, 0)
+        val.Text = string.format("%." .. dec .. "f", v) .. (suffix or "")
+    end
+    register(flag, norm(default), visual, cb, norm)
+    makeDraggable(hit, function(pos)
+        local rel = math.clamp((pos.X - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+        setControl(flag, min + (max - min) * rel)
+    end, page)
+end
+
+-- options: { {label, value}, ... } (3 options max on a phone)
+local function Segmented(page, name, flag, options, default, cb)
+    local pw = 64
+    local width = #options * pw + (#options - 1) * 4
+    local f = newRow(page, 36)
+    rowLabel(f, name, width + 28)
+    local holder = make("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0),
+        Size = UDim2.fromOffset(width, 24), BackgroundTransparency = 1,
+    }, f)
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder,
+    }, holder)
+    local pills = {}
+    for i, o in ipairs(options) do
+        local b = make("TextButton", {
+            Size = UDim2.fromOffset(pw, 24), BackgroundColor3 = T.off, BorderSizePixel = 0, Text = o[1],
+            Font = FONT_B, TextSize = 11, TextColor3 = T.dim, AutoButtonColor = false, LayoutOrder = i,
+        }, holder)
+        round(b, 7)
+        local g = gradient(b)
+        g.Enabled = false
+        pills[i] = { btn = b, grad = g, value = o[2] }
+        Root:Add(b.Activated:Connect(function() setControl(flag, o[2]) end))
+    end
+    local function visual(v)
+        for _, p in ipairs(pills) do
+            local on = p.value == v
+            p.grad.Enabled = on
+            p.btn.BackgroundColor3 = on and WHITE or T.off
+            p.btn.TextColor3 = on and WHITE or T.dim
+        end
+    end
+    register(flag, default, visual, cb)
+end
+
+local HUE_SEQ = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 1, 1)),
+    ColorSequenceKeypoint.new(1 / 6, Color3.fromHSV(1 / 6, 1, 1)),
+    ColorSequenceKeypoint.new(2 / 6, Color3.fromHSV(2 / 6, 1, 1)),
+    ColorSequenceKeypoint.new(3 / 6, Color3.fromHSV(3 / 6, 1, 1)),
+    ColorSequenceKeypoint.new(4 / 6, Color3.fromHSV(4 / 6, 1, 1)),
+    ColorSequenceKeypoint.new(5 / 6, Color3.fromHSV(5 / 6, 1, 1)),
+    ColorSequenceKeypoint.new(1, Color3.fromHSV(0, 1, 1)),
+})
+local PICK_H = 134
+
+-- value is stored as "#RRGGBB"; cb receives a Color3
+local function ColorPicker(page, name, flag, default, cb)
+    default = colorToHex(hexToColor(default))
+    local wrap = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = T.row, BorderSizePixel = 0,
+        ClipsDescendants = true, LayoutOrder = nextOrder(page),
+    }, page)
+    round(wrap, 8)
+    local head = make("TextButton", {
+        Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+    }, wrap)
+    rowLabel(head, name, 110)
+    local swatch = make("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -34, 0.5, 0), Size = UDim2.fromOffset(34, 18),
+        BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, head)
+    round(swatch, 5); outline(swatch, T.ink, 1.5, 0.2)
+    local chev = label(head, "▼", 9, T.dim, FONT_B, Enum.TextXAlignment.Center)
+    chev.AnchorPoint = Vector2.new(1, 0.5); chev.Position = UDim2.new(1, -8, 0.5, 0); chev.Size = UDim2.fromOffset(18, 18)
+
+    local panel = make("Frame", {
+        Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 0, PICK_H), BackgroundTransparency = 1,
+    }, wrap)
+    local sv = make("Frame", {
+        Position = UDim2.fromOffset(12, 4), Size = UDim2.fromOffset(160, 96), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, panel)
+    round(sv, 6)
+    local wf = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, sv)
+    round(wf, 6)
+    make("UIGradient", { Transparency = NumberSequence.new(0, 1) }, wf)
+    local bf = make("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0 }, sv)
+    round(bf, 6)
+    make("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0) }, bf)
+    local svCur = make("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(12, 12), BackgroundTransparency = 1,
+        BorderSizePixel = 0, ZIndex = 3,
+    }, sv)
+    round(svCur, 6); outline(svCur, WHITE, 2, 0)
+
+    local hue = make("Frame", {
+        Position = UDim2.fromOffset(12, 108), Size = UDim2.fromOffset(160, 14), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, panel)
+    round(hue, 7)
+    make("UIGradient", { Color = HUE_SEQ }, hue)
+    local hueCur = make("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(6, 18), BackgroundColor3 = WHITE,
+        BorderSizePixel = 0, ZIndex = 3,
+    }, hue)
+    round(hueCur, 3); outline(hueCur, T.ink, 1.5, 0.2)
+
+    local prev = make("Frame", {
+        Position = UDim2.fromOffset(184, 4), Size = UDim2.new(1, -196, 0, 44), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+    }, panel)
+    round(prev, 8); outline(prev, T.line, 1, 0.3)
+    local hex = make("TextBox", {
+        Position = UDim2.fromOffset(184, 56), Size = UDim2.new(1, -196, 0, 30), BackgroundColor3 = T.ink,
+        BorderSizePixel = 0, Text = "", Font = FONT_B, TextSize = 13, TextColor3 = T.text,
+        ClearTextOnFocus = false, PlaceholderText = "#RRGGBB", PlaceholderColor3 = T.dim,
+    }, panel)
+    round(hex, 7); outline(hex, T.line, 1, 0.3)
+    local reset = make("TextButton", {
+        Position = UDim2.fromOffset(184, 94), Size = UDim2.new(1, -196, 0, 28), BackgroundColor3 = T.off,
+        BorderSizePixel = 0, Text = "Reset", Font = FONT_B, TextSize = 12, TextColor3 = T.text, AutoButtonColor = false,
+    }, panel)
+    round(reset, 7)
+
+    local h, s, v = hexToColor(default):ToHSV()
+    local function visual(hx)
+        local c = hexToColor(hx)
+        if colorToHex(Color3.fromHSV(h, s, v)) ~= colorToHex(c) then h, s, v = c:ToHSV() end
+        swatch.BackgroundColor3 = c
+        prev.BackgroundColor3 = c
+        sv.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+        svCur.Position = UDim2.new(s, 0, 1 - v, 0)
+        hueCur.Position = UDim2.new(h, 0, 0.5, 0)
+        if not hex:IsFocused() then hex.Text = colorToHex(c) end
+    end
+    register(flag, default, visual, function(hx) if cb then cb(hexToColor(hx)) end end,
+        function(x) return colorToHex(hexToColor(x)) end)
+
+    makeDraggable(sv, function(pos)
+        s = math.clamp((pos.X - sv.AbsolutePosition.X) / math.max(sv.AbsoluteSize.X, 1), 0, 1)
+        v = 1 - math.clamp((pos.Y - sv.AbsolutePosition.Y) / math.max(sv.AbsoluteSize.Y, 1), 0, 1)
+        setControl(flag, colorToHex(Color3.fromHSV(h, s, v)))
+    end, page)
+    makeDraggable(hue, function(pos)
+        h = math.clamp((pos.X - hue.AbsolutePosition.X) / math.max(hue.AbsoluteSize.X, 1), 0, 0.999)
+        setControl(flag, colorToHex(Color3.fromHSV(h, s, v)))
+    end, page)
+    Root:Add(hex.FocusLost:Connect(function()
+        local txt = hex.Text:match("^%s*#?(%x%x%x%x%x%x)%s*$")
+        if txt then setControl(flag, "#" .. txt) else hex.Text = Flags[flag] end
+    end))
+    Root:Add(reset.Activated:Connect(function() setControl(flag, default) end))
+
+    local open = false
+    Root:Add(head.Activated:Connect(function()
+        open = not open
+        chev.Text = open and "▲" or "▼"
+        tween(wrap, 0.18, { Size = UDim2.new(1, 0, 0, open and (36 + PICK_H) or 36) })
+    end))
+    hoverable(head, wrap)
+end
+
+local function Presets(page, name, flag, list)
+    local f = newRow(page, 40)
+    rowLabel(f, name, 24 + #list * 30)
+    local holder = make("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0),
+        Size = UDim2.fromOffset(#list * 30 - 6, 24), BackgroundTransparency = 1,
+    }, f)
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+    }, holder)
+    for i, hx in ipairs(list) do
+        local b = make("TextButton", {
+            Size = UDim2.fromOffset(24, 24), BackgroundColor3 = hexToColor(hx), Text = "",
+            AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = i,
+        }, holder)
+        round(b, 12); outline(b, WHITE, 1, 0.7)
+        Root:Add(b.Activated:Connect(function() setControl(flag, hx) end))
+    end
+end
+
+local function Input(page, name, flag, default, placeholder, cb)
+    local f = newRow(page, 36)
+    rowLabel(f, name, 190)
+    local box = make("TextBox", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(170, 24),
+        BackgroundColor3 = T.ink, BorderSizePixel = 0, Text = default, PlaceholderText = placeholder or "",
+        PlaceholderColor3 = T.dim, Font = FONT, TextSize = 12, TextColor3 = T.text, ClearTextOnFocus = false,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+    }, f)
+    round(box, 6); outline(box, T.line, 1, 0.3)
+    register(flag, default, function(v) if not box:IsFocused() then box.Text = v end end, cb)
+    Root:Add(box.FocusLost:Connect(function() setControl(flag, box.Text) end))
+end
+
+local function Button(page, name, cb, danger)
+    local b = make("TextButton", {
+        Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = T.row, BorderSizePixel = 0, Text = name,
+        Font = FONT_B, TextSize = 13, TextColor3 = danger and T.bad or T.text, AutoButtonColor = false,
+        LayoutOrder = nextOrder(page),
+    }, page)
+    round(b, 8); outline(b, T.line, 1, 0.4)
+    hoverable(b, b)
+    Root:Add(b.MouseButton1Down:Connect(function() tween(b, 0.06, { BackgroundColor3 = T.off }) end))
+    Root:Add(b.Activated:Connect(function()
+        tween(b, 0.12, { BackgroundColor3 = T.row })
+        local ok, err = pcall(cb)
+        if not ok then warn("[DevilX] " .. name .. ": " .. tostring(err)) end
+    end))
+end
+
+local function Chip(page, name, ok, hint)
+    local f = newRow(page, 34)
+    rowLabel(f, name, 110)
+    local pill = make("TextLabel", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(74, 20),
+        BackgroundColor3 = ok and T.good or T.bad, BackgroundTransparency = 0.78, BorderSizePixel = 0,
+        Text = ok and "available" or (hint or "missing"), Font = FONT_B, TextSize = 11,
+        TextColor3 = ok and T.good or T.bad,
+    }, f)
+    round(pill, 10)
+end
+
+-- 12. player records (shared by ESP and aim) ----------------------------------------------
+local ESP  = { on = false }
+local BOT  = { on = false, count = 0 }
+local Recs = {}
+
+local function killDrawing(o)
+    pcall(function()
+        if o.Remove then o:Remove() elseif o.Destroy then o:Destroy() end
+    end)
+end
+local function wipeDrawings(r)
+    for _, g in pairs(r.d) do
+        if g then
+            for i = 1, g.n do killDrawing(g.o[i]) end
+        end
+    end
+    r.d = {}
+    r.shown = false
+end
+
+local function refreshRec(r)
+    local c = r.plr.Character
+    r.char, r.hum, r.root, r.head, r.skel, r.aimP = c, nil, nil, nil, nil, nil
+    if c then
+        r.hum  = c:FindFirstChildOfClass("Humanoid")
+        r.root = c:FindFirstChild("HumanoidRootPart")
+        r.head = c:FindFirstChild("Head")
+        r.r6   = r.hum ~= nil and r.hum.RigType == Enum.HumanoidRigType.R6
+    end
+end
+
+-- returns hum, root, head while the character is intact; refreshes the cache otherwise
+local function liveParts(r)
+    local c = r.char
+    if not c or not c.Parent then return nil end
+    local hum, root, head = r.hum, r.root, r.head
+    if not (hum and root and head and hum.Parent == c and root.Parent == c and head.Parent == c) then
+        refreshRec(r)
+        hum, root, head = r.hum, r.root, r.head
+        if not (hum and root and head) then return nil end
+    end
+    return hum, root, head
+end
+
+local function trackPlayer(plr)
+    if plr == LP or Recs[plr] then return end
+    local r = { plr = plr, d = {} }
+    Recs[plr] = r
+    refreshRec(r)
+    r.conn = plr.CharacterAdded:Connect(function(c)
+        r.char = c
+        if BOT.DropModel then BOT.DropModel(c) end
+        task.spawn(function()
+            c:WaitForChild("Humanoid", 5)
+            c:WaitForChild("HumanoidRootPart", 5)
+            c:WaitForChild("Head", 5)
+            if plr.Character == c then refreshRec(r) end
+        end)
+    end)
+end
+local function untrackPlayer(plr)
+    local r = Recs[plr]
+    if not r then return end
+    Recs[plr] = nil
+    if r.conn then r.conn:Disconnect() end
+    wipeDrawings(r)
+    if ESP.Forget then ESP.Forget(plr) end
+end
+-- bots (NPC humanoids) live in the same table through a stand-in "player" table
+local function trackBot(ps)
+    if Recs[ps] then return nil end
+    local r = { plr = ps, d = {}, isBot = true }
+    Recs[ps] = r
+    refreshRec(r)
+    return r
+end
+for _, p in ipairs(Players:GetPlayers()) do trackPlayer(p) end
+Root:Add(Players.PlayerAdded:Connect(trackPlayer))
+Root:Add(Players.PlayerRemoving:Connect(untrackPlayer))
+
+-- shared line-of-sight check (one RaycastParams, filter rebuilt only when our character changes)
+local RP = RaycastParams.new()
+RP.FilterType = Enum.RaycastFilterType.Exclude
+RP.IgnoreWater = true
+local rpChar
+local function lineOfSight(from, part, char)
+    local lc = LP.Character
+    if lc ~= rpChar then
+        rpChar = lc
+        RP.FilterDescendantsInstances = lc and { lc } or {}
+    end
+    local res = Workspace:Raycast(from, part.Position - from, RP)
+    return res == nil or res.Instance:IsDescendantOf(char)
+end
+
+-- 13. ESP --------------------------------------------------------------------------------------
+local function buildESP()
+    local f = Flags
+    return {
+        on = f.esp_on,
+        box = f.esp_box, boxStyle = f.esp_box_style, fill = f.esp_fill, fillAlpha = f.esp_fill_alpha / 100,
+        names = f.esp_names, dist = f.esp_dist, health = f.esp_health, hpText = f.esp_hptext, tool = f.esp_tool,
+        headDot = f.esp_head, tracer = f.esp_tracer, tracerOrigin = f.esp_origin, skeleton = f.esp_skel,
+        team = f.esp_team, visible = f.esp_visible, teamColors = f.esp_teamcol, rainbow = f.esp_rainbow,
+        maxDist = f.esp_maxdist, thick = f.esp_thick, alpha = f.esp_alpha / 100, skelDist = f.esp_skel_dist,
+        offX = f.esp_offx, offY = f.esp_offy,
+        arrows = f.esp_arrows, arrowRadius = f.esp_arrow_radius, arrowSize = f.esp_arrow_size,
+        chams = f.esp_chams, chamsXray = f.esp_chams_xray, chamsFill = f.esp_chams_alpha / 100,
+        chamsOut = f.esp_chams_out / 100, chamsMax = f.esp_chams_max,
+        items = f.esp_items, itemFilter = f.esp_items_filter, itemDist = f.esp_items_dist,
+        colBox = hexToColor(f.col_box), colTracer = hexToColor(f.col_tracer), colSkel = hexToColor(f.col_skel),
+        colChams = hexToColor(f.col_chams), colChamsOut = hexToColor(f.col_chams_out),
+        colArrow = hexToColor(f.col_arrow), colItems = hexToColor(f.col_items),
+    }
+end
+
+-- bots reuse the player style and swap in their own switches, colour and range
+local function buildBotESP()
+    local base = cached("esp", buildESP)
+    local c = {}
+    for k, v in pairs(base) do c[k] = v end
+    local f = Flags
+    c.on = f.bot_esp
+    c.box, c.names, c.dist, c.health = f.bot_box, f.bot_names, f.bot_dist, f.bot_health
+    c.tracer, c.skeleton, c.chams = f.bot_tracer, f.bot_skel, f.bot_chams
+    c.maxDist = f.bot_maxdist
+    c.team, c.teamColors, c.tool, c.arrows, c.items = false, false, false, false, false
+    local col = hexToColor(f.col_bot)
+    c.colBox, c.colTracer, c.colSkel, c.colChams = col, col, col, col
+    return c
+end
+
+do
+    local FONT_D = 0
+    pcall(function() FONT_D = Drawing.Fonts.UI end)
+    local BLACK = Color3.new(0, 0, 0)
+    local Chams = {}
+    local conn
+    local lastChams, errAt = 0, 0
+    local rainbow = WHITE
+    local G = { x = 0, y = 0, w = 0, h = 0, cx = 0 }
+
+    -- drawing objects live in groups; a group is shown/hidden as one unit and built lazily
+    local function D(class, props)
+        if not CAP.drawing then return nil end
+        local ok, o = pcall(Drawing.new, class)
+        if not ok or not o then return nil end
+        for k, v in pairs(props) do pcall(function() o[k] = v end) end
+        pcall(function() o.Visible = false end)
+        return o
+    end
+    local function group(...)
+        local n = select("#", ...)
+        local g = { vis = false, n = n, o = { ... } }
+        for i = 1, n do
+            if not g.o[i] then return false end
+        end
+        return g
+    end
+    local function show(g, v)
+        if g.vis == v then return end
+        g.vis = v
+        local o = g.o
+        for i = 1, g.n do o[i].Visible = v end
+    end
+    local function grp(r, name, build)
+        local g = r.d[name]
+        if g == nil then
+            g = build() or false
+            r.d[name] = g
+        end
+        return g
+    end
+    local function hide(r, name)
+        local g = r.d[name]
+        if g and g.vis then show(g, false) end
+    end
+    local function hideAll(r)
+        if not r.shown then return end
+        r.shown = false
+        for _, g in pairs(r.d) do
+            if g and g.vis then show(g, false) end
+        end
+    end
+
+    local function bFill()
+        return group(D("Square", { Filled = true, Thickness = 1, Transparency = 0.2, Color = WHITE, ZIndex = 1 }))
+    end
+    local function bBox()
+        return group(
+            D("Square", { Filled = false, Thickness = 3, Transparency = 1, Color = BLACK, ZIndex = 2 }),
+            D("Square", { Filled = false, Thickness = 1, Transparency = 1, Color = WHITE, ZIndex = 3 }))
+    end
+    local function bCorner()
+        local objs = {}
+        for i = 1, 16 do
+            objs[i] = D("Line", {
+                Thickness = i <= 8 and 3 or 1, Transparency = 1, Color = i <= 8 and BLACK or WHITE,
+                ZIndex = i <= 8 and 2 or 3,
+            })
+        end
+        return group(table.unpack(objs, 1, 16))
+    end
+    local function textBuilder(size, color)
+        return function()
+            return group(D("Text", {
+                Size = size, Center = true, Outline = true, OutlineColor = BLACK, Color = color,
+                Transparency = 1, Font = FONT_D, ZIndex = 4,
+            }))
+        end
+    end
+    local bName   = textBuilder(13, WHITE)
+    local bDist   = textBuilder(12, Color3.fromRGB(200, 204, 220))
+    local bTool   = textBuilder(11, Color3.fromRGB(255, 226, 140))
+    local bHpText = textBuilder(10, WHITE)
+    local function bHp()
+        return group(
+            D("Line", { Thickness = 4, Transparency = 1, Color = BLACK, ZIndex = 2 }),
+            D("Line", { Thickness = 2, Transparency = 1, Color = WHITE, ZIndex = 3 }))
+    end
+    local function bHead()
+        return group(D("Circle", { Thickness = 1, Filled = false, NumSides = 20, Radius = 3, Transparency = 1, Color = WHITE, ZIndex = 3 }))
+    end
+    local function bSnap()
+        return group(
+            D("Line", { Thickness = 3, Transparency = 1, Color = BLACK, ZIndex = 2 }),
+            D("Line", { Thickness = 1, Transparency = 1, Color = WHITE, ZIndex = 3 }))
+    end
+    local function bSkel()
+        local objs = {}
+        for i = 1, 14 do objs[i] = D("Line", { Thickness = 1, Transparency = 1, Color = WHITE, ZIndex = 3 }) end
+        return group(table.unpack(objs, 1, 14))
+    end
+    local function bArrow()
+        return group(
+            D("Triangle", { Filled = true, Thickness = 1, Transparency = 0.9, Color = WHITE, ZIndex = 4 }),
+            D("Text", { Size = 11, Center = true, Outline = true, OutlineColor = BLACK, Color = WHITE, Transparency = 1, Font = FONT_D, ZIndex = 4 }))
+    end
+
+    local GROUPS = { "fill", "box", "corner", "name", "dist", "tool", "hp", "hptext", "head", "snap", "skel" }
+    local CORNER_SEGS = {
+        { 0, 0, 1, 0 }, { 0, 0, 0, 1 }, { 1, 0, -1, 0 }, { 1, 0, 0, 1 },
+        { 0, 1, 1, 0 }, { 0, 1, 0, -1 }, { 1, 1, -1, 0 }, { 1, 1, 0, -1 },
+    }
+    local R15 = {
+        { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+        { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+        { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+        { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+        { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+    }
+    local R6 = {
+        { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+        { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+    }
+
+    -- bone parts are resolved once per character, not once per frame
+    local function skelData(r, now)
+        local sk = r.skel
+        if sk and sk.char == r.char and (sk.full or now - sk.t < 2) then return sk end
+        local c = r.char
+        if not c then return nil end
+        local list = r.r6 and R6 or R15
+        local idx, parts, links, n, full = {}, {}, {}, 0, true
+        local function slot(name)
+            local i = idx[name]
+            if i then return i end
+            local p = c:FindFirstChild(name)
+            if not p then return nil end
+            n = n + 1
+            idx[name] = n
+            parts[n] = p
+            return n
+        end
+        for i = 1, #list do
+            local a, b = slot(list[i][1]), slot(list[i][2])
+            if a and b then links[#links + 1] = { a, b } else full = false end
+        end
+        sk = { char = c, parts = parts, n = n, links = links, pts = {}, full = full, t = now }
+        r.skel = sk
+        return sk
+    end
+
+    local function toolName(r, now)
+        if r.tool == nil or now - (r.toolT or 0) > 0.3 then
+            r.toolT = now
+            local t = r.char:FindFirstChildOfClass("Tool")
+            r.tool = t and t.Name or ""
+        end
+        return r.tool
+    end
+
+    local function espPlayer(plr, r, cfg, cam, vp, camPos, now)
+        if not cfg.on then return hideAll(r) end
+        local hum, root, head = liveParts(r)
+        if not hum or hum.Health <= 0 then return hideAll(r) end
+        if cfg.team and isTeammate(plr) then return hideAll(r) end
+        local rp = root.Position
+        local dist = (camPos - rp).Magnitude
+        if dist > cfg.maxDist then return hideAll(r) end
+        if cfg.visible then
+            if r.vis == nil or now - (r.visT or 0) > 0.12 then
+                r.visT = now
+                r.vis = lineOfSight(camPos, head, r.char)
+            end
+            if not r.vis then return hideAll(r) end
+        end
+        r.shown = true
+
+        local col = cfg.colBox
+        if cfg.rainbow then col = rainbow elseif cfg.teamColors then col = plr.TeamColor.Color end
+        local ox, oy = cfg.offX, cfg.offY
+
+        local rv = cam:WorldToViewportPoint(rp)
+        local rootOn = rv.Z > 0 and rv.X >= 0 and rv.X <= vp.X and rv.Y >= 0 and rv.Y <= vp.Y
+
+        -- off-screen arrow (mirrored when the target is behind the camera)
+        if cfg.arrows and not rootOn then
+            local g = grp(r, "arrow", bArrow)
+            if g then
+                local dx, dy = rv.X - vp.X * 0.5, rv.Y - vp.Y * 0.5
+                if rv.Z < 0 then dx, dy = -dx, -dy end
+                if dx == 0 and dy == 0 then dy = 1 end
+                local ang = math.atan2(dy, dx)
+                local ca, sa = math.cos(ang), math.sin(ang)
+                local R, sz = cfg.arrowRadius, cfg.arrowSize
+                local ax, ay = vp.X * 0.5 + ox + ca * R, vp.Y * 0.5 + oy + sa * R
+                local tri, txt = g.o[1], g.o[2]
+                tri.PointA = Vector2.new(ax + ca * sz, ay + sa * sz)
+                tri.PointB = Vector2.new(ax + math.cos(ang + 2.5) * sz, ay + math.sin(ang + 2.5) * sz)
+                tri.PointC = Vector2.new(ax + math.cos(ang - 2.5) * sz, ay + math.sin(ang - 2.5) * sz)
+                tri.Color = cfg.colArrow
+                txt.Position = Vector2.new(ax + ca * (sz + 12), ay + sa * (sz + 8))
+                txt.Text = math.floor(dist) .. "m"
+                show(g, true)
+            end
+        else
+            hide(r, "arrow")
+        end
+
+        -- screen box from head top and feet: two projections instead of a full bounding box
+        local feet = rp.Y - (root.Size.Y * 0.5 + (r.r6 and 2 or hum.HipHeight))
+        local tV = cam:WorldToViewportPoint(Vector3.new(rp.X, head.Position.Y + head.Size.Y * 0.5 + 0.15, rp.Z))
+        local bV = cam:WorldToViewportPoint(Vector3.new(rp.X, feet - 0.1, rp.Z))
+        local onScreen = false
+        if tV.Z > 0 and bV.Z > 0 then
+            local h = math.abs(bV.Y - tV.Y)
+            if h > 2 then
+                local w = h * 0.5
+                local cx = (tV.X + bV.X) * 0.5 + ox
+                local y = math.min(tV.Y, bV.Y) + oy
+                G.x = math.floor(cx - w * 0.5 + 0.5)
+                G.y = math.floor(y + 0.5)
+                G.w = math.floor(w + 0.5)
+                G.h = math.floor(h + 0.5)
+                G.cx = math.floor(cx + 0.5)
+                onScreen = G.x + G.w >= 0 and G.x <= vp.X and G.y + G.h >= 0 and G.y <= vp.Y
+            end
+        end
+        if not onScreen then
+            for i = 1, #GROUPS do hide(r, GROUPS[i]) end
+            return
+        end
+
+        local x, y, w, h = G.x, G.y, G.w, G.h
+        local pos, size = Vector2.new(x, y), Vector2.new(w, h)
+
+        if cfg.fill then
+            local g = grp(r, "fill", bFill)
+            if g then
+                local f = g.o[1]
+                f.Position = pos; f.Size = size; f.Color = col; f.Transparency = cfg.fillAlpha
+                show(g, true)
+            end
+        else hide(r, "fill") end
+
+        if cfg.box and cfg.boxStyle ~= "Corner" then
+            local g = grp(r, "box", bBox)
+            if g then
+                local o, b = g.o[1], g.o[2]
+                o.Position = pos; o.Size = size; o.Thickness = cfg.thick + 2
+                b.Position = pos; b.Size = size; b.Thickness = cfg.thick; b.Color = col; b.Transparency = cfg.alpha
+                show(g, true)
+            end
+        else hide(r, "box") end
+
+        if cfg.box and cfg.boxStyle == "Corner" then
+            local g = grp(r, "corner", bCorner)
+            if g then
+                local cl = math.max(4, math.min(w, h) * 0.3)
+                for i = 1, 8 do
+                    local s = CORNER_SEGS[i]
+                    local a = Vector2.new(x + s[1] * w, y + s[2] * h)
+                    local b = Vector2.new(a.X + s[3] * cl, a.Y + s[4] * cl)
+                    local ol, ln = g.o[i], g.o[i + 8]
+                    ol.From = a; ol.To = b; ol.Thickness = cfg.thick + 2
+                    ln.From = a; ln.To = b; ln.Thickness = cfg.thick; ln.Color = col; ln.Transparency = cfg.alpha
+                end
+                show(g, true)
+            end
+        else hide(r, "corner") end
+
+        if cfg.names then
+            local g = grp(r, "name", bName)
+            if g then
+                local t = g.o[1]
+                if not g.init then g.init = true; t.Text = (r.isBot and "[BOT] " or "") .. plr.Name end
+                t.Position = Vector2.new(G.cx, y - 16)
+                show(g, true)
+            end
+        else hide(r, "name") end
+
+        local by = y + h + 2
+        if cfg.dist then
+            local g = grp(r, "dist", bDist)
+            if g then
+                local t = g.o[1]
+                t.Text = math.floor(dist) .. "m"
+                t.Position = Vector2.new(G.cx, by)
+                show(g, true)
+                by = by + 13
+            end
+        else hide(r, "dist") end
+
+        if cfg.tool then
+            local nm = toolName(r, now)
+            local g = grp(r, "tool", bTool)
+            if g and nm ~= "" then
+                local t = g.o[1]
+                t.Text = nm
+                t.Position = Vector2.new(G.cx, by)
+                show(g, true)
+            elseif g then
+                show(g, false)
+            end
+        else hide(r, "tool") end
+
+        local hpR = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        if cfg.health then
+            local g = grp(r, "hp", bHp)
+            if g then
+                local bg, bar = g.o[1], g.o[2]
+                local bx = x - 5
+                bg.From = Vector2.new(bx, y - 1); bg.To = Vector2.new(bx, y + h + 1)
+                bar.From = Vector2.new(bx, y + h); bar.To = Vector2.new(bx, y + h * (1 - hpR))
+                bar.Color = Color3.fromHSV(hpR * 0.33, 0.85, 1)
+                show(g, true)
+            end
+        else hide(r, "hp") end
+
+        if cfg.hpText and cfg.health then
+            local g = grp(r, "hptext", bHpText)
+            if g then
+                local t = g.o[1]
+                t.Text = tostring(math.floor(hum.Health + 0.5))
+                t.Position = Vector2.new(x - 17, y + h * (1 - hpR) - 6)
+                show(g, true)
+            end
+        else hide(r, "hptext") end
+
+        if cfg.headDot then
+            local g = grp(r, "head", bHead)
+            local hv = cam:WorldToViewportPoint(head.Position)
+            if g and hv.Z > 0 then
+                local c = g.o[1]
+                c.Position = Vector2.new(math.floor(hv.X + ox), math.floor(hv.Y + oy))
+                c.Radius = math.max(2, h * 0.07)
+                c.Color = col
+                show(g, true)
+            elseif g then
+                show(g, false)
+            end
+        else hide(r, "head") end
+
+        if cfg.tracer then
+            local g = grp(r, "snap", bSnap)
+            if g then
+                local o = cfg.tracerOrigin
+                local oy2 = (o == "Top" and 0) or (o == "Center" and vp.Y * 0.5) or vp.Y
+                local to = Vector2.new(G.cx, o == "Top" and y or (y + h))
+                local from = Vector2.new(vp.X * 0.5 + ox, oy2 + oy)
+                local bg, ln = g.o[1], g.o[2]
+                bg.From = from; bg.To = to; bg.Thickness = cfg.thick + 2
+                ln.From = from; ln.To = to; ln.Thickness = cfg.thick
+                ln.Color = cfg.rainbow and rainbow or cfg.colTracer; ln.Transparency = cfg.alpha
+                show(g, true)
+            end
+        else hide(r, "snap") end
+
+        if cfg.skeleton and dist <= cfg.skelDist then
+            local g = grp(r, "skel", bSkel)
+            local sk = g and skelData(r, now)
+            if sk then
+                local parts, pts, links, lines = sk.parts, sk.pts, sk.links, g.o
+                for i = 1, sk.n do
+                    local p = parts[i]
+                    if p.Parent then pts[i] = cam:WorldToViewportPoint(p.Position) else pts[i] = false end
+                end
+                local scol = cfg.rainbow and rainbow or cfg.colSkel
+                for i = 1, g.n do
+                    local ln = lines[i]
+                    local lk = links[i]
+                    local a, b
+                    if lk then a, b = pts[lk[1]], pts[lk[2]] end
+                    if a and b and a.Z > 0 and b.Z > 0 then
+                        ln.From = Vector2.new(a.X + ox, a.Y + oy)
+                        ln.To = Vector2.new(b.X + ox, b.Y + oy)
+                        ln.Color = scol; ln.Transparency = cfg.alpha
+                        ln.Visible = true
+                    else
+                        ln.Visible = false
+                    end
+                end
+                g.vis = true
+            elseif g then
+                show(g, false)
+            end
+        else hide(r, "skel") end
+    end
+
+    -- chams: Highlights are capped by the engine (31, disabled ones count too), so only the
+    -- nearest few exist and the rest are destroyed rather than disabled
+    local function killCham(plr)
+        local hl = Chams[plr]
+        if hl then pcall(function() hl:Destroy() end) end
+        Chams[plr] = nil
+    end
+    local function clearChams()
+        for plr in pairs(Chams) do killCham(plr) end
+    end
+    local chamList = {}
+    local function chamsStep(cfg, bcfg, camPos)
+        table.clear(chamList)
+        for plr, r in pairs(Recs) do
+            local c = r.isBot and bcfg or cfg
+            if c.on and c.chams then
+                local hum, root = liveParts(r)
+                if hum and hum.Health > 0 and not (c.team and isTeammate(plr)) then
+                    local d = (camPos - root.Position).Magnitude
+                    if d <= c.maxDist then chamList[#chamList + 1] = { plr, d, c } end
+                end
+            end
+        end
+        table.sort(chamList, function(x, y) return x[2] < y[2] end)
+        local keep = {}
+        for i = 1, math.min(#chamList, cfg.chamsMax) do keep[chamList[i][1]] = chamList[i][3] end
+        for plr in pairs(Chams) do
+            if not keep[plr] then killCham(plr) end
+        end
+        for plr, c in pairs(keep) do
+            local r = Recs[plr]
+            local hl = Chams[plr]
+            if not hl then
+                local ok, h = pcall(Instance.new, "Highlight")
+                if ok and h then
+                    h.Name = "DEVILX_Cham"
+                    if pcall(function() h.Parent = protectedParent() end) then
+                        Chams[plr] = h
+                        hl = h
+                    else
+                        pcall(function() h:Destroy() end)
+                    end
+                end
+            end
+            if hl then
+                if hl.Adornee ~= r.char then hl.Adornee = r.char end
+                hl.FillColor = c.colChams
+                hl.OutlineColor = c.colChamsOut
+                hl.FillTransparency = 1 - c.chamsFill
+                hl.OutlineTransparency = 1 - c.chamsOut
+                hl.DepthMode = c.chamsXray and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
+                hl.Enabled = true
+            end
+        end
+    end
+
+    -- item esp: scan is chunked so a big map does not freeze the client
+    local Items = { active = false }
+    local tracked, count, itemConn, token, startedFilter = {}, 0, nil, 0, nil
+    local filterStr, filterList = nil, {}
+    local MAXN = 120
+    local lastItems = 0
+
+    local function parseFilter(s)
+        if s == filterStr then return filterList end
+        filterStr, filterList = s, {}
+        for w in tostring(s):gmatch("[^,]+") do
+            local k = w:lower():match("^%s*(.-)%s*$")
+            if k ~= "" then filterList[#filterList + 1] = k end
+        end
+        return filterList
+    end
+    local function consider(inst, list)
+        if tracked[inst] or count >= MAXN then return end
+        if not (inst:IsA("Tool") or inst:IsA("Model")) then return end
+        local nm = inst.Name:lower()
+        for i = 1, #list do
+            if nm:find(list[i], 1, true) then
+                if inst:IsA("Tool") and Players:GetPlayerFromCharacter(inst.Parent) then return end
+                if inst:IsA("Model") and (Players:GetPlayerFromCharacter(inst) or inst:FindFirstChildOfClass("Humanoid")) then return end
+                tracked[inst] = {}
+                count = count + 1
+                return
+            end
+        end
+    end
+    local function itemPos(inst)
+        if inst:IsA("Tool") then
+            local hd = inst:FindFirstChild("Handle")
+            return hd and hd.Position
+        end
+        local p = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
+        return p and p.Position
+    end
+    function Items.Stop()
+        token = token + 1
+        if itemConn then itemConn:Disconnect(); itemConn = nil end
+        for _, it in pairs(tracked) do
+            if it.g then
+                for i = 1, it.g.n do killDrawing(it.g.o[i]) end
+            end
+        end
+        tracked, count = {}, 0
+        Items.active = false
+    end
+    function Items.Start(filter)
+        Items.Stop()
+        Items.active = true
+        startedFilter = filter
+        local my = token
+        local list = parseFilter(filter)
+        itemConn = Workspace.DescendantAdded:Connect(function(inst) consider(inst, list) end)
+        task.spawn(function()
+            local desc = Workspace:GetDescendants()
+            for i = 1, #desc do
+                if token ~= my then return end
+                consider(desc[i], list)
+                if i % 1500 == 0 then task.wait() end
+            end
+        end)
+    end
+    function Items.Step(cfg, cam, camPos, now)
+        if not Items.active or startedFilter ~= cfg.itemFilter then Items.Start(cfg.itemFilter) end
+        if now - lastItems < 0.05 then return end
+        lastItems = now
+        local vp = cam.ViewportSize
+        for inst, it in pairs(tracked) do
+            local drawn = false
+            if inst.Parent then
+                local pos = itemPos(inst)
+                if pos then
+                    local d = (camPos - pos).Magnitude
+                    if d <= cfg.itemDist then
+                        local v = cam:WorldToViewportPoint(pos)
+                        if v.Z > 0 and v.X >= 0 and v.X <= vp.X and v.Y >= 0 and v.Y <= vp.Y then
+                            if it.g == nil then
+                                it.g = group(
+                                    D("Square", { Filled = false, Thickness = 1, Transparency = 1, Size = Vector2.new(12, 12), Color = WHITE, ZIndex = 3 }),
+                                    D("Text", { Size = 12, Center = true, Outline = true, OutlineColor = BLACK, Color = WHITE, Transparency = 1, Font = FONT_D, ZIndex = 4 })) or false
+                            end
+                            local g = it.g
+                            if g then
+                                local sq, tx = g.o[1], g.o[2]
+                                sq.Position = Vector2.new(math.floor(v.X + cfg.offX) - 6, math.floor(v.Y + cfg.offY) - 6)
+                                sq.Color = cfg.colItems
+                                tx.Color = cfg.colItems
+                                tx.Position = Vector2.new(math.floor(v.X + cfg.offX), math.floor(v.Y + cfg.offY) - 24)
+                                tx.Text = inst.Name .. "  " .. math.floor(d) .. "m"
+                                show(g, true)
+                                drawn = true
+                            end
+                        end
+                    end
+                end
+            else
+                if it.g then
+                    for i = 1, it.g.n do killDrawing(it.g.o[i]) end
+                    it.g = nil
+                end
+                tracked[inst] = nil
+                count = count - 1
+            end
+            if not drawn and it.g and it.g.vis then show(it.g, false) end
+        end
+    end
+
+    local function report(err)
+        local now = os.clock()
+        if now - errAt > 5 then
+            errAt = now
+            warn("[DevilX] esp: " .. tostring(err))
+        end
+    end
+
+    local function step()
+        local cam = Workspace.CurrentCamera
+        if not cam then return end
+        local cfg = cached("esp", buildESP)
+        local bcfg = cached("botesp", buildBotESP)
+        local vp, camPos, now = cam.ViewportSize, cam.CFrame.Position, os.clock()
+        rainbow = Color3.fromHSV((now * 0.25) % 1, 0.9, 1)
+        for plr, r in pairs(Recs) do
+            if now >= (r.backoff or 0) then
+                local ok, err = pcall(espPlayer, plr, r, r.isBot and bcfg or cfg, cam, vp, camPos, now)
+                if not ok then
+                    r.backoff = now + 2
+                    wipeDrawings(r)
+                    report(err)
+                end
+            end
+        end
+        if now - lastChams > 0.25 then
+            lastChams = now
+            local ok, err = pcall(chamsStep, cfg, bcfg, camPos)
+            if not ok then report(err) end
+        end
+        if cfg.on and cfg.items and CAP.drawing then
+            local ok, err = pcall(Items.Step, cfg, cam, camPos, now)
+            if not ok then report(err) end
+        elseif Items.active then
+            Items.Stop()
+        end
+    end
+
+    function ESP.Start()
+        if ESP.on then return end
+        ESP.on = true
+        conn = RunService.RenderStepped:Connect(step)
+    end
+    function ESP.Stop()
+        ESP.on = false
+        if conn then conn:Disconnect(); conn = nil end
+        pcall(function()
+            for _, r in pairs(Recs) do
+                for _, g in pairs(r.d) do
+                    if g and g.vis then show(g, false) end
+                end
+                r.shown = false
+            end
+        end)
+        clearChams()
+        Items.Stop()
+    end
+    function ESP.Destroy()
+        ESP.Stop()
+        for _, r in pairs(Recs) do wipeDrawings(r) end
+    end
+    function ESP.Forget(plr) killCham(plr) end
+    -- runs while players or bots are shown
+    function ESP.Refresh()
+        if Flags.esp_on or Flags.bot_esp then ESP.Start() else ESP.Stop() end
+    end
+end
+
+-- 13b. bots ----------------------------------------------------------------------------------------
+-- A bot is a Humanoid model that belongs to no player. Each one gets a stand-in "player" table so
+-- ESP, aim and the aim warning treat it like any other record.
+do
+    local BOT_TEAM = Color3.fromRGB(255, 169, 77)
+    local known = {}                 -- [Humanoid] = stand-in
+    local conn, token = nil, 0
+    local exStr, exList = nil, {}
+
+    local function exclusions()
+        local str = Flags.bot_exclude or ""
+        if str ~= exStr then
+            exStr, exList = str, {}
+            for w in tostring(str):gmatch("[^,]+") do
+                local k = w:lower():match("^%s*(.-)%s*$")
+                if k ~= "" then exList[#exList + 1] = k end
+            end
+        end
+        return exList
+    end
+    local function changed()
+        if BOT.onChange then BOT.onChange(BOT.count) end
+    end
+    local function drop(hum)
+        local ps = known[hum]
+        if not ps then return end
+        known[hum] = nil
+        BOT.count = BOT.count - 1
+        untrackPlayer(ps)
+        changed()
+    end
+    local function consider(hum, retry)
+        if known[hum] then return end
+        local m = hum.Parent
+        if not m or not m:IsA("Model") then return end
+        if m == LP.Character or Players:GetPlayerFromCharacter(m) or Players:FindFirstChild(m.Name) then return end
+        local nm = m.Name:lower()
+        local ex = exclusions()
+        for i = 1, #ex do
+            if nm:find(ex[i], 1, true) then return end
+        end
+        if not (m:FindFirstChild("HumanoidRootPart") and m:FindFirstChild("Head")) then
+            if not retry then
+                task.delay(2, function()
+                    if BOT.on and hum.Parent == m then consider(hum, true) end
+                end)
+            end
+            return
+        end
+        local ps = {
+            Name = m.Name, DisplayName = m.Name, Character = m, isBot = true,
+            TeamColor = { Color = BOT_TEAM },
+        }
+        local r = trackBot(ps)
+        if not r then return end
+        known[hum] = ps
+        BOT.count = BOT.count + 1
+        r.conn = m.AncestryChanged:Connect(function(_, parent)
+            if not parent then drop(hum) end
+        end)
+        changed()
+    end
+
+    function BOT.Start()
+        if BOT.on then return end
+        BOT.on = true
+        token = token + 1
+        local my = token
+        conn = Workspace.DescendantAdded:Connect(function(inst)
+            if inst.ClassName == "Humanoid" then consider(inst) end
+        end)
+        task.spawn(function()
+            local desc = Workspace:GetDescendants()
+            for i = 1, #desc do
+                if token ~= my then return end
+                local d = desc[i]
+                if d.ClassName == "Humanoid" then consider(d) end
+                if i % 1500 == 0 then task.wait() end
+            end
+        end)
+        changed()
+    end
+    function BOT.Stop()
+        BOT.on = false
+        token = token + 1
+        if conn then conn:Disconnect(); conn = nil end
+        local list = {}
+        for hum in pairs(known) do list[#list + 1] = hum end
+        for _, hum in ipairs(list) do drop(hum) end
+        BOT.count = 0
+        changed()
+    end
+    -- scanning runs while any bot option is on
+    function BOT.Refresh()
+        if Flags.bot_scan or Flags.bot_esp or Flags.bot_aim or Flags.bot_warn then BOT.Start() else BOT.Stop() end
+    end
+    function BOT.Rescan()
+        if BOT.on then BOT.Stop() end
+        BOT.Refresh()
+    end
+    -- a player's character that was briefly mistaken for a bot (replication race)
+    function BOT.DropModel(m)
+        for hum, ps in pairs(known) do
+            if ps.Character == m then drop(hum) end
+        end
+    end
+    function BOT.Names(n)
+        local out = {}
+        for _, ps in pairs(known) do
+            out[#out + 1] = ps.Name
+            if #out >= n then break end
+        end
+        return out
+    end
+end
+
+-- 14. aim ---------------------------------------------------------------------------------------
+local function buildAim()
+    local f = Flags
+    local method = f.aim_method
+    if method == "mouse" and not CAP.mouse then method = "camera" end
+    return {
+        method = method, part = f.aim_part, priority = f.aim_priority, fov = f.aim_fov, maxDist = f.aim_max_dist,
+        showFov = f.aim_show_fov, ignoreMouse = f.aim_ignore_mouse, smooth = f.aim_smooth / 100,
+        jitter = f.aim_jitter, gain = f.aim_gain, prediction = f.aim_prediction, pingComp = f.aim_ping_comp,
+        gravityComp = f.aim_gravity_comp, team = f.aim_team, alive = f.aim_alive, wall = f.aim_wall,
+        wallHold = f.aim_wall_hold, all360 = f.aim_360, trig = f.aim_trigger, trigRadius = f.aim_trigger_thresh,
+        trigDelay = f.aim_trigger_delay, trigJitter = f.aim_trigger_jitter, fovCol = hexToColor(f.col_fov),
+        hard = f.aim_hard, hardBlock = f.aim_hard_block,
+        players = f.aim_players, bots = f.bot_aim, botTrig = f.bot_trigger,
+    }
+end
+
+local AIM = { on = false }
+do
+    local RENDER = "DEVILX_AIM"
+    local target, busy = nil, false
+    local excl = {}
+    local ping, pingT = 0, 0
+    local sensSaved
+
+    -- fov ring is a GUI circle: smooth edge, no Drawing dependency
+    local ring = make("Frame", {
+        Name = "FovRing", AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1,
+        Size = UDim2.fromOffset(180, 180), Position = UDim2.fromScale(0.5, 0.5), Visible = false,
+    }, GUI)
+    make("UICorner", { CornerRadius = UDim.new(1, 0) }, ring)
+    local rs = outline(ring, WHITE, 1.5, 0)
+    local rg = make("UIGradient", {
+        Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.5, 0.7), NumberSequenceKeypoint.new(1, 0),
+        }),
+    }, rs)
+
+    local function usable(r, cfg)
+        local hum = liveParts(r)
+        if not hum then return false end
+        if cfg.alive and hum.Health <= 0 then return false end
+        if r.isBot then
+            if not cfg.bots then return false end
+        elseif not cfg.players then
+            return false
+        end
+        if cfg.team and isTeammate(r.plr) then return false end
+        return true
+    end
+    local function partOf(r, name)
+        local p = r.aimP
+        if p and r.aimN == name and p.Parent then return p end
+        local c = r.char
+        if not c then return nil end
+        p = c:FindFirstChild(name) or c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso") or r.root
+        r.aimP, r.aimN = p, name
+        return p
+    end
+    local function predicted(part, cfg)
+        local pos = part.Position
+        local t = cfg.prediction
+        if t <= 0 then return pos end
+        local vel = part.AssemblyLinearVelocity
+        pos = pos + vel * t
+        if cfg.pingComp > 0 then pos = pos + vel * (ping * cfg.pingComp) end
+        if cfg.gravityComp and vel.Y < -1 then
+            pos = pos + Vector3.new(0, 0.5 * Workspace.Gravity * t * t, 0)
+        end
+        return pos
+    end
+
+    local function pickBest(cfg, cam, camPos, ref)
+        local best, bestPos
+        local bestScore = math.huge
+        for _, r in pairs(Recs) do
+            if not excl[r] and usable(r, cfg) then
+                local part = partOf(r, cfg.part)
+                if part then
+                    local pos = predicted(part, cfg)
+                    local wd = (camPos - pos).Magnitude
+                    if wd <= cfg.maxDist then
+                        local sp = cam:WorldToViewportPoint(pos)
+                        local inFront = sp.Z > 0
+                        local d2c = inFront and (Vector2.new(sp.X, sp.Y) - ref).Magnitude or math.huge
+                        if cfg.all360 or (inFront and d2c <= cfg.fov) then
+                            local score
+                            if cfg.priority == "distance" then score = wd
+                            elseif cfg.priority == "health" then score = r.hum.Health
+                            else score = (inFront and d2c or 9999) + wd * 0.1 end
+                            if score < bestScore then
+                                bestScore, best, bestPos = score, r, pos
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return best, bestPos
+    end
+
+    local function findTarget(cfg, cam, camPos, ref)
+        local cur = target
+        if cur then
+            if usable(cur, cfg) then
+                local part = partOf(cur, cfg.part)
+                if part then
+                    local pos = predicted(part, cfg)
+                    local keep = true
+                    if cfg.wall and cfg.wallHold then keep = lineOfSight(camPos, part, cur.char) end
+                    if keep and not cfg.all360 and not cfg.hard then
+                        local sp = cam:WorldToViewportPoint(pos)
+                        keep = sp.Z > 0 and (Vector2.new(sp.X, sp.Y) - ref).Magnitude <= cfg.fov
+                    end
+                    if keep then return cur, pos end
+                end
+            end
+            target = nil
+        end
+        table.clear(excl)
+        -- wall checks are the expensive part: only run them on the best few candidates
+        for _ = 1, 4 do
+            local r, pos = pickBest(cfg, cam, camPos, ref)
+            if not r then return nil end
+            if not cfg.wall or lineOfSight(camPos, partOf(r, cfg.part), r.char) then
+                target = r
+                return r, pos
+            end
+            excl[r] = true
+        end
+        return nil
+    end
+
+    local function aimCamera(cam, pos, cfg, dt)
+        local cur = cam.CFrame
+        local goal = CFrame.lookAt(cur.Position, pos)
+        if cfg.hard then
+            cam.CFrame = goal
+            return
+        end
+        local base = math.clamp(cfg.smooth, 0.01, 1)
+        local alpha = 1 - (1 - base) ^ (dt * 60)
+        if base < 1 then
+            -- ease out near the target; at smoothness 100 the pull is full strength
+            local diff = (goal.LookVector - cur.LookVector).Magnitude
+            alpha = alpha * (0.5 + math.min(1, diff) * 0.5)
+        end
+        local nxt = cur:Lerp(goal, alpha)
+        if cfg.jitter > 0 then
+            local k = cfg.jitter * 0.01 * dt * 60
+            nxt = nxt * CFrame.Angles((math.random() - 0.5) * 2 * k, (math.random() - 0.5) * 2 * k, 0)
+        end
+        cam.CFrame = nxt
+    end
+
+    local function aimMouse(sp, center, cfg, dt)
+        if sp.Z <= 0 then return end
+        local base = math.clamp(cfg.smooth, 0.01, 1)
+        local alpha = 1 - (1 - base) ^ (dt * 60)
+        if cfg.hard then alpha = 1 end
+        local dx = (sp.X - center.X) * alpha * cfg.gain
+        local dy = (sp.Y - center.Y) * alpha * cfg.gain
+        if cfg.jitter > 0 then
+            local k = cfg.jitter * dt * 60
+            dx = dx + (math.random() - 0.5) * 2 * k
+            dy = dy + (math.random() - 0.5) * 2 * k
+        end
+        pcall(mousemoverel, dx, dy)
+    end
+
+    local function fire(cfg, center)
+        busy = true
+        local delay = math.max(0, (cfg.trigDelay + (math.random() - 0.5) * cfg.trigJitter) / 1000)
+        task.spawn(function()
+            task.wait(delay)
+            if AIM.on and target then
+                pcall(function()
+                    local vim = game:GetService("VirtualInputManager")
+                    local x, y = math.floor(center.X), math.floor(center.Y)
+                    vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+                    task.wait(0.015)
+                    vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+                end)
+            end
+            busy = false
+        end)
+    end
+
+    local function step(dt)
+        local cam = Workspace.CurrentCamera
+        if not cam then return end
+        local cfg = cached("aim", buildAim)
+        dt = math.clamp(dt, 0.001, 0.1)
+        local now = os.clock()
+        if cfg.pingComp > 0 and now - pingT > 0.5 then
+            pingT = now
+            local ok, p = pcall(function() return LP:GetNetworkPing() end)
+            if ok and p then ping = p end
+        end
+        local vp = cam.ViewportSize
+        local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+        local ref = cfg.ignoreMouse and center or UIS:GetMouseLocation()
+        local r, pos = findTarget(cfg, cam, cam.CFrame.Position, ref)
+
+        local freeze = r ~= nil and cfg.hard and cfg.hardBlock
+        if freeze and not sensSaved then
+            sensSaved = UIS.MouseDeltaSensitivity
+            UIS.MouseDeltaSensitivity = 0
+        elseif not freeze and sensSaved then
+            UIS.MouseDeltaSensitivity = sensSaved
+            sensSaved = nil
+        end
+
+        if cfg.showFov and not cfg.all360 then
+            ring.Visible = true
+            ring.Size = UDim2.fromOffset(cfg.fov * 2, cfg.fov * 2)
+            ring.Position = UDim2.fromOffset(ref.X, ref.Y)
+            rs.Color = cfg.fovCol
+            rs.Thickness = r and 2.5 or 1.5
+            rg.Rotation = (rg.Rotation + dt * (r and 220 or 50)) % 360
+        else
+            ring.Visible = false
+        end
+        if not r then return end
+
+        local sp = cam:WorldToViewportPoint(pos)
+        if cfg.method == "mouse" then aimMouse(sp, center, cfg, dt) else aimCamera(cam, pos, cfg, dt) end
+        if cfg.trig and (cfg.botTrig or not r.isBot) and not busy and sp.Z > 0
+            and (Vector2.new(sp.X, sp.Y) - center).Magnitude <= cfg.trigRadius then
+            fire(cfg, center)
+        end
+    end
+
+    function AIM.Start()
+        if AIM.on then return end
+        AIM.on = true
+        pcall(function() RunService:UnbindFromRenderStep(RENDER) end)
+        RunService:BindToRenderStep(RENDER, Enum.RenderPriority.Camera.Value + 1, step)
+    end
+    function AIM.Stop()
+        AIM.on = false
+        target = nil
+        if sensSaved then
+            UIS.MouseDeltaSensitivity = sensSaved
+            sensSaved = nil
+        end
+        pcall(function() RunService:UnbindFromRenderStep(RENDER) end)
+        ring.Visible = false
+    end
+end
+
+-- 15. virtual joystick ----------------------------------------------------------------------------
+-- Native controls are disabled while it is shown, so the joystick is the only walk input.
+local JOY = { on = false, x = 0, y = 0, moving = false }
+do
+    local frame, base, knob
+    local built, controls, disabled = false, nil, false
+
+    local function getControls()
+        if controls then return controls end
+        local ok, c = pcall(function()
+            local pm = LP:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule", 3)
+            return require(pm):GetControls()
+        end)
+        if ok and c then controls = c end
+        return controls
+    end
+    local function setNative(enable)
+        local c = getControls()
+        if not c then return end
+        if enable and disabled then
+            pcall(function() c:Enable() end)
+            disabled = false
+        elseif not enable and not disabled then
+            pcall(function() c:Disable() end)
+            disabled = true
+        end
+    end
+
+    local function build()
+        built = true
+        frame = make("Frame", {
+            Name = "Joystick", AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 36, 1, -36),
+            Size = UDim2.fromOffset(160, 160), BackgroundTransparency = 1, Visible = false,
+        }, GUI)
+        base = make("Frame", {
+            Size = UDim2.fromScale(1, 1), BackgroundColor3 = T.ink, BackgroundTransparency = 0.45, BorderSizePixel = 0,
+        }, frame)
+        make("UICorner", { CornerRadius = UDim.new(1, 0) }, base)
+        outline(base, WHITE, 1.5, 0.6)
+        knob = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(56, 56),
+            BackgroundColor3 = WHITE, BorderSizePixel = 0,
+        }, base)
+        make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+        gradient(knob, 45); outline(knob, WHITE, 1.5, 0.45)
+        local hit = make("TextButton", {
+            Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+        }, base)
+        makeDraggable(hit, function(pos)
+            local c = base.AbsolutePosition + base.AbsoluteSize * 0.5
+            local d = Vector2.new(pos.X, pos.Y) - c
+            local maxd = math.max(base.AbsoluteSize.X * 0.5 - knob.AbsoluteSize.X * 0.5, 1)
+            if d.Magnitude > maxd then d = d.Unit * maxd end
+            knob.Position = UDim2.new(0.5, d.X, 0.5, d.Y)
+            JOY.x, JOY.y = d.X / maxd, d.Y / maxd
+        end, nil, nil, function()
+            knob.Position = UDim2.fromScale(0.5, 0.5)
+            JOY.x, JOY.y = 0, 0
+        end)
+
+        Root:Add(RunService.RenderStepped:Connect(function()
+            if not JOY.on then return end
+            local c = LP.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            local cam = Workspace.CurrentCamera
+            if not hum or not cam then return end
+            if JOY.x * JOY.x + JOY.y * JOY.y < 0.0025 then
+                if JOY.moving then
+                    JOY.moving = false
+                    hum:Move(Vector3.zero, false)
+                end
+                return
+            end
+            local look, rv = cam.CFrame.LookVector, cam.CFrame.RightVector
+            local fwd = Vector3.new(look.X, 0, look.Z)
+            local rgt = Vector3.new(rv.X, 0, rv.Z)
+            if fwd.Magnitude < 0.01 or rgt.Magnitude < 0.01 then return end
+            local dir = fwd.Unit * (-JOY.y) + rgt.Unit * JOY.x
+            JOY.moving = true
+            hum:Move(dir.Magnitude > 1 and dir.Unit or dir, false)
+        end))
+    end
+
+    function JOY.Show(v)
+        v = v and true or false
+        if v and not built then build() end
+        JOY.on = v
+        if frame then frame.Visible = v end
+        if v then
+            setNative(false)
+        else
+            JOY.x, JOY.y = 0, 0
+            local c = LP.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            if hum then hum:Move(Vector3.zero, false) end
+            setNative(true)
+        end
+    end
+end
+
+-- on-screen jump button. Deliberately not makeDraggable: that system tracks one finger
+-- and would drop the joystick when a second finger presses jump.
+do
+    local button, held, stepConn
+
+    local function humanoid()
+        local c = LP.Character
+        return c and c:FindFirstChildOfClass("Humanoid")
+    end
+    local function release()
+        if not held then return end
+        held = nil
+        if stepConn then stepConn:Disconnect(); stepConn = nil end
+        local hum = humanoid()
+        if hum then hum.Jump = false end
+        tween(button, 0.08, { BackgroundTransparency = 0.45, Size = UDim2.fromOffset(84, 84) })
+    end
+    local function press(input)
+        if held then return end
+        held = input
+        tween(button, 0.08, { BackgroundTransparency = 0.15, Size = UDim2.fromOffset(78, 78) })
+        local hum = humanoid()
+        if hum then
+            hum.Jump = true
+            -- the custom button does not raise UIS.JumpRequest, so infinite jump is handled here
+            if Flags.move_infjump then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+        end
+        -- Stepped runs before physics and after the native controls have written Jump
+        stepConn = RunService.Stepped:Connect(function()
+            local h = humanoid()
+            if h then h.Jump = true end
+        end)
+    end
+
+    local function build()
+        button = make("TextButton", {
+            Name = "JumpButton", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -78, 1, -78),
+            Size = UDim2.fromOffset(84, 84), BackgroundColor3 = T.ink, BackgroundTransparency = 0.45,
+            BorderSizePixel = 0, Text = "", AutoButtonColor = false, Visible = false,
+        }, GUI)
+        make("UICorner", { CornerRadius = UDim.new(1, 0) }, button)
+        outline(button, WHITE, 1.5, 0.6)
+        local cap = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.fromOffset(56, 56), BackgroundColor3 = WHITE, BorderSizePixel = 0,
+        }, button)
+        make("UICorner", { CornerRadius = UDim.new(1, 0) }, cap)
+        gradient(cap, 45); outline(cap, WHITE, 1.5, 0.45)
+        label(cap, "▲", 22, WHITE, FONT_B, Enum.TextXAlignment.Center)
+
+        Root:Add(button.InputBegan:Connect(function(i)
+            local t = i.UserInputType
+            if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then press(i) end
+        end))
+        -- global release: a finger that slides off the button must not leave jump stuck
+        Root:Add(UIS.InputEnded:Connect(function(i)
+            if held and (i == held or (i.UserInputType == Enum.UserInputType.MouseButton1
+                and held.UserInputType == Enum.UserInputType.MouseButton1)) then
+                release()
+            end
+        end))
+        Root:Add(UIS.WindowFocusReleased:Connect(release))
+    end
+
+    function JOY.ShowJump(v)
+        if v and not button then build() end
+        if not v then release() end
+        if button then button.Visible = v and true or false end
+    end
+end
+
+-- 15b. defense: aim warning + auto-strafe -------------------------------------------------------------
+-- Detection reads the head direction the game replicates for other players. Games that do not
+-- replicate where a player aims will simply never raise a warning.
+local function buildDef()
+    local f = Flags
+    return {
+        warn = f.def_warn, strafe = f.def_strafe, range = f.def_range, radius = f.def_radius, bots = f.bot_warn,
+        spin = f.def_spin, spinAlert = f.def_spin_alert, spinSpeed = f.def_spin_speed, spinMode = f.def_spin_mode,
+    }
+end
+
+local DEF = { on = false }
+do
+    local RENDER = "DEVILX_DEF"
+    local MOVE_KEYS = {
+        Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D,
+        Enum.KeyCode.Up, Enum.KeyCode.Down, Enum.KeyCode.Left, Enum.KeyCode.Right,
+    }
+    local glow = make("Frame", {
+        Name = "AimGlow", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false,
+    }, GUI)
+    local glowStroke = outline(glow, T.bad, 10, 0.6)
+    local bar = make("Frame", {
+        Name = "AimWarn", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 56),
+        Size = UDim2.fromOffset(0, 30), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = T.ink,
+        BackgroundTransparency = 0.1, BorderSizePixel = 0, Visible = false,
+    }, GUI)
+    round(bar, 8); outline(bar, T.bad, 1.5, 0.2); pad(bar, 12, 0, 12, 0)
+    local barText = label(bar, "", 13, T.text, FONT_B)
+    barText.Size = UDim2.fromOffset(0, 30); barText.AutomaticSize = Enum.AutomaticSize.X
+
+    local names, count = {}, 0
+    local lastScan, lastTxt = 0, ""
+    local flip, flipAt, strafing = 1, 0, false
+
+    -- who is aiming at me: distance from my root to each player's head ray
+    local function scan(cfg)
+        count = 0
+        table.clear(names)
+        local me = LP.Character
+        local myRoot = me and me:FindFirstChild("HumanoidRootPart")
+        if not myRoot then return end
+        local myPos = myRoot.Position
+        for plr, r in pairs(Recs) do
+            local hum, _, head = liveParts(r)
+            if hum and hum.Health > 0 and not isTeammate(plr) and (cfg.bots or not r.isBot) then
+                local rel = myPos - head.Position
+                local look = head.CFrame.LookVector
+                local along = rel:Dot(look)
+                if along > 1 and along <= cfg.range then
+                    local off = (rel - look * along).Magnitude
+                    if off <= cfg.radius then
+                        count = count + 1
+                        if #names < 3 then names[#names + 1] = (r.isBot and "[BOT] " or "") .. plr.Name .. " " .. math.floor(along) .. "m" end
+                    end
+                end
+            end
+        end
+    end
+
+    -- we can only tell that the player is idle when we own the stick (on-screen joystick) or have keys
+    local function userIdle()
+        if JOY.on then return JOY.x * JOY.x + JOY.y * JOY.y < 0.0025 end
+        if UIS.TouchEnabled and not UIS.KeyboardEnabled then return false end
+        if UIS:GetFocusedTextBox() then return false end
+        for i = 1, #MOVE_KEYS do
+            if UIS:IsKeyDown(MOVE_KEYS[i]) then return false end
+        end
+        return true
+    end
+
+    local function release()
+        if not strafing then return end
+        strafing = false
+        local c = LP.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        if hum then hum:Move(Vector3.zero, false) end
+    end
+    local function strafe(now)
+        local c = LP.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        local root = c and c:FindFirstChild("HumanoidRootPart")
+        if not hum or not root or hum.Health <= 0 or hum.Sit or Flags.move_fly or not userIdle() then
+            strafing = false
+            return
+        end
+        if now >= flipAt then
+            flip = -flip
+            flipAt = now + 0.28 + math.random() * 0.25
+        end
+        local cam = Workspace.CurrentCamera
+        local rv = cam and cam.CFrame.RightVector or root.CFrame.RightVector
+        local dir = Vector3.new(rv.X, 0, rv.Z)
+        if dir.Magnitude < 0.01 then return end
+        strafing = true
+        hum:Move(dir.Unit * flip, false)
+    end
+
+    -- spin: rotates our own root every frame; AutoRotate is switched off meanwhile and restored after
+    local spinHum, savedAuto = nil, nil
+    local spinSign, spinFlipAt = 1, 0
+    local function stopSpin()
+        if not spinHum then return end
+        local h = spinHum
+        spinHum = nil
+        if savedAuto ~= nil then pcall(function() h.AutoRotate = savedAuto end) end
+        savedAuto = nil
+    end
+    local function spin(cfg, dt, now)
+        local c = LP.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        local root = c and c:FindFirstChild("HumanoidRootPart")
+        if not hum or not root or hum.Health <= 0 or hum.Sit or Flags.move_fly then
+            stopSpin()
+            return
+        end
+        if spinHum ~= hum then
+            stopSpin()
+            spinHum = hum
+            savedAuto = hum.AutoRotate
+            hum.AutoRotate = false
+        end
+        local sign = 1
+        if cfg.spinMode == "ccw" then
+            sign = -1
+        elseif cfg.spinMode == "switch" then
+            if now >= spinFlipAt then
+                spinSign = -spinSign
+                spinFlipAt = now + 0.35 + math.random() * 0.6
+            end
+            sign = spinSign
+        end
+        root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(cfg.spinSpeed) * math.min(dt, 0.1) * sign, 0)
+    end
+
+    local function step(dt)
+        local cfg = cached("def", buildDef)
+        local now = os.clock()
+        if now - lastScan >= 0.1 then
+            lastScan = now
+            scan(cfg)
+        end
+        local alert = count > 0
+        if cfg.warn and alert then
+            local txt = "Aimed at by " .. table.concat(names, ", ")
+            if txt ~= lastTxt then
+                lastTxt = txt
+                barText.Text = txt
+            end
+            bar.Visible = true
+            glow.Visible = true
+            glowStroke.Transparency = 0.55 + 0.35 * math.sin(now * 9)
+        else
+            bar.Visible = false
+            glow.Visible = false
+        end
+        if cfg.strafe and alert then strafe(now) else release() end
+        if cfg.spin and (alert or not cfg.spinAlert) then spin(cfg, dt, now) else stopSpin() end
+    end
+
+    function DEF.Stop()
+        DEF.on = false
+        pcall(function() RunService:UnbindFromRenderStep(RENDER) end)
+        bar.Visible = false
+        glow.Visible = false
+        release()
+        stopSpin()
+    end
+    -- called whenever one of the defense toggles changes
+    function DEF.Refresh()
+        local want = Flags.def_warn or Flags.def_strafe or Flags.def_spin
+        if want and not DEF.on then
+            DEF.on = true
+            pcall(function() RunService:UnbindFromRenderStep(RENDER) end)
+            RunService:BindToRenderStep(RENDER, Enum.RenderPriority.Camera.Value + 3, step)
+        elseif not want and DEF.on then
+            DEF.Stop()
+        end
+    end
+end
+
+-- 16. movement ----------------------------------------------------------------------------------------
+local MOVE = {}
+do
+    local flyMaid
+    local holdUp, holdDown = false, false
+    local jumpConn, statConn
+    local origs = setmetatable({}, { __mode = "k" })
+
+    local holder = make("Frame", {
+        Name = "FlyButtons", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -28, 0.5, 0),
+        Size = UDim2.fromOffset(64, 150), BackgroundTransparency = 1, Visible = false,
+    }, GUI)
+    local function flyButton(glyph, y, setter)
+        local b = make("TextButton", {
+            Position = UDim2.fromOffset(0, y), Size = UDim2.fromOffset(64, 64), BackgroundColor3 = T.ink,
+            BackgroundTransparency = 0.3, Text = glyph, Font = FONT_B, TextSize = 22, TextColor3 = WHITE,
+            AutoButtonColor = false, BorderSizePixel = 0,
+        }, holder)
+        round(b, 32)
+        local st = outline(b, WHITE, 1.5, 0.5)
+        onAccent(function(a) st.Color = a end)
+        local function press(on)
+            setter(on)
+            tween(b, 0.08, { BackgroundTransparency = on and 0.05 or 0.3 })
+        end
+        Root:Add(b.InputBegan:Connect(function(i)
+            local t = i.UserInputType
+            if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then press(true) end
+        end))
+        Root:Add(b.InputEnded:Connect(function(i)
+            local t = i.UserInputType
+            if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then press(false) end
+        end))
+    end
+    flyButton("▲", 0, function(on) holdUp = on end)
+    flyButton("▼", 86, function(on) holdDown = on end)
+
+    local function humRoot()
+        local c = LP.Character
+        if not c then return nil end
+        local hum = c:FindFirstChildOfClass("Humanoid")
+        local root = c:FindFirstChild("HumanoidRootPart")
+        if hum and root then return hum, root end
+        return nil
+    end
+
+    -- returns false when it could not start
+    function MOVE.SetFly(on)
+        if flyMaid then flyMaid:Clean(); flyMaid = nil end
+        holdUp, holdDown = false, false
+        holder.Visible = false
+        if not on then return true end
+        local hum, root = humRoot()
+        if not hum then
+            notify("Fly", "No character to attach to yet", "bad")
+            return false
+        end
+        flyMaid = Maid.new()
+        local bv = flyMaid:Add(make("BodyVelocity", { MaxForce = Vector3.new(1e5, 1e5, 1e5), Velocity = Vector3.zero }, root))
+        local bg = flyMaid:Add(make("BodyGyro", { MaxTorque = Vector3.new(1e5, 1e5, 1e5), P = 3000, D = 100, CFrame = root.CFrame }, root))
+        flyMaid:Add(function()
+            local h = humRoot()
+            if h then h.PlatformStand = false end
+        end)
+        holder.Visible = true
+        flyMaid:Add(RunService.RenderStepped:Connect(function()
+            local h, r = humRoot()
+            local cam = Workspace.CurrentCamera
+            if not h or not cam then return end
+            if bv.Parent ~= r then bv.Parent = r; bg.Parent = r end
+            h.PlatformStand = true
+
+            local look, rv = cam.CFrame.LookVector, cam.CFrame.RightVector
+            local flat = Vector3.new(look.X, 0, look.Z)
+            local fr = Vector3.new(rv.X, 0, rv.Z)
+            local dir = Vector3.zero
+            if flat.Magnitude > 0.01 and fr.Magnitude > 0.01 then
+                flat, fr = flat.Unit, fr.Unit
+                local fwdAmt, rgtAmt
+                if JOY.on and (JOY.x ~= 0 or JOY.y ~= 0) then
+                    fwdAmt, rgtAmt = -JOY.y, JOY.x
+                else
+                    local md = h.MoveDirection
+                    fwdAmt, rgtAmt = md:Dot(flat), md:Dot(fr)
+                end
+                dir = (Flags.fly_pitch and look or flat) * fwdAmt + fr * rgtAmt
+                bg.CFrame = CFrame.lookAt(r.Position, r.Position + flat)
+            end
+            if holdUp or UIS:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.yAxis end
+            if holdDown or UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.yAxis end
+            if dir.Magnitude > 1 then dir = dir.Unit end
+            bv.Velocity = dir * Flags.fly_speed
+        end))
+        return true
+    end
+
+    function MOVE.SetInfJump(on)
+        if jumpConn then jumpConn:Disconnect(); jumpConn = nil end
+        if not on then return end
+        jumpConn = UIS.JumpRequest:Connect(function()
+            local h = humRoot()
+            if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
+        end)
+    end
+
+    -- speed / jump override: originals are remembered per humanoid and restored when switched off
+    local function applyStats()
+        local h = humRoot()
+        if not h then return end
+        local st = origs[h]
+        if not st then st = {}; origs[h] = st end
+        if Flags.move_speed_on then
+            if st.ws == nil then st.ws = h.WalkSpeed end
+            if h.WalkSpeed ~= Flags.move_speed then h.WalkSpeed = Flags.move_speed end
+        elseif st.ws ~= nil then
+            h.WalkSpeed = st.ws
+            st.ws = nil
+        end
+        if Flags.move_jump_on then
+            if st.jp == nil then st.jp, st.jh, st.use = h.JumpPower, h.JumpHeight, h.UseJumpPower end
+            local p = Flags.move_jumppower
+            if h.UseJumpPower then
+                if h.JumpPower ~= p then h.JumpPower = p end
+            else
+                h.JumpHeight = p * p / (2 * Workspace.Gravity)
+            end
+        elseif st.jp ~= nil then
+            if st.use then h.JumpPower = st.jp else h.JumpHeight = st.jh end
+            st.jp, st.jh, st.use = nil, nil, nil
+        end
+    end
+    function MOVE.Refresh()
+        pcall(applyStats)
+        local want = Flags.move_speed_on or Flags.move_jump_on
+        if want and not statConn then
+            statConn = RunService.Heartbeat:Connect(function() pcall(applyStats) end)
+        elseif not want and statConn then
+            statConn:Disconnect()
+            statConn = nil
+        end
+    end
+
+    function MOVE.StopAll()
+        MOVE.SetFly(false)
+        MOVE.SetInfJump(false)
+        Flags.move_speed_on, Flags.move_jump_on = false, false
+        MOVE.Refresh()
+    end
+end
+
+-- 16b. teleport ----------------------------------------------------------------------------------------
+local TP = { saved = nil, selected = nil, armed = false }
+do
+    local banner
+    local touches = {}
+
+    local function myParts()
+        local c = LP.Character
+        local hum = c and c:FindFirstChildOfClass("Humanoid")
+        local root = c and c:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) or hum.Health <= 0 then
+            notify("Teleport", "Your character is not ready", "bad")
+            return nil
+        end
+        if hum.SeatPart then
+            notify("Teleport", "Get out of the seat first", "bad")
+            return nil
+        end
+        return c, hum, root
+    end
+
+    local function moveTo(cf, what)
+        local c, _, root = myParts()
+        if not c then return false end
+        local from = root.Position
+        c:PivotTo(cf)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        notify("Teleport", what, "good", 1.5)
+        -- some games send the character back; say so instead of pretending it worked
+        task.delay(0.7, function()
+            if not root.Parent then return end
+            local toStart = (root.Position - from).Magnitude
+            local toGoal = (root.Position - cf.Position).Magnitude
+            if toGoal > 30 and toStart < 15 then
+                notify("Teleport", "The game moved you back", "bad", 3)
+            end
+        end)
+        return true
+    end
+
+    -- target root, or nil plus the reason
+    function TP.PartsOf(plr)
+        local c = plr and plr.Character
+        if not c then return nil, "no character" end
+        local hum = c:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Health <= 0 then return nil, "dead" end
+        local root = c:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) then return nil, "not loaded (too far?)" end
+        return root
+    end
+
+    function TP.ToPlayer(plr)
+        if not plr or not plr.Parent then
+            notify("Teleport", "Pick a player in the list first", "bad")
+            return false
+        end
+        local root, why = TP.PartsOf(plr)
+        if not root then
+            notify("Teleport", plr.DisplayName .. ": " .. why, "bad")
+            return false
+        end
+        -- 3 studs behind the target, standing upright
+        local pos = (root.CFrame * CFrame.new(0, 0, 3)).Position
+        local look = Vector3.new(root.Position.X, pos.Y, root.Position.Z)
+        local cf = (look - pos).Magnitude > 0.1 and CFrame.lookAt(pos, look) or CFrame.new(pos)
+        return moveTo(cf, "Moved to " .. plr.DisplayName)
+    end
+
+    function TP.Nearest()
+        local c, _, my = myParts()
+        if not c then return false end
+        local best, bestD
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP and not (Flags.tp_team and isTeammate(p)) then
+                local root = TP.PartsOf(p)
+                if root then
+                    local d = (root.Position - my.Position).Magnitude
+                    if not bestD or d < bestD then best, bestD = p, d end
+                end
+            end
+        end
+        if not best then
+            notify("Teleport", "No reachable player found", "bad")
+            return false
+        end
+        return TP.ToPlayer(best)
+    end
+
+    function TP.Save()
+        local c, _, root = myParts()
+        if not c then return false end
+        TP.saved = root.CFrame
+        local p = root.Position
+        notify("Teleport", string.format("Point saved: %.0f, %.0f, %.0f", p.X, p.Y, p.Z), "good")
+        return true
+    end
+
+    function TP.ToSaved()
+        if not TP.saved then
+            notify("Teleport", "Save a point first", "bad")
+            return false
+        end
+        return moveTo(TP.saved, "Back at the saved point")
+    end
+
+    function TP.Disarm()
+        TP.armed = false
+        touches = {}
+        if banner then banner.Visible = false end
+    end
+
+    -- the next short tap / click in the world is the destination
+    function TP.Arm()
+        if not banner then
+            banner = make("TextButton", {
+                AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -90),
+                Size = UDim2.fromOffset(280, 36), BackgroundColor3 = T.ink, BorderSizePixel = 0,
+                Text = "Tap a point. Press here to cancel", Font = FONT_B, TextSize = 13,
+                TextColor3 = T.text, AutoButtonColor = false, ZIndex = 50,
+            }, GUI)
+            round(banner, 10)
+            local st = outline(banner, T.accent, 1.5, 0)
+            onAccent(function(a) st.Color = a end)
+            Root:Add(banner.Activated:Connect(TP.Disarm))
+        end
+        TP.armed = true
+        touches = {}
+        banner.Visible = true
+        setMenu(false)
+    end
+
+    local function teleportToScreen(x, y)
+        local cam = Workspace.CurrentCamera
+        local c, hum, root = myParts()
+        if not cam or not c then return end
+        local ray = cam:ScreenPointToRay(x, y)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { c }
+        params.RespectCanCollide = true
+        local hit = Workspace:Raycast(ray.Origin, ray.Direction * 5000, params)
+        if not hit then
+            notify("Teleport", "Nothing solid there, try another spot", "bad")
+            return
+        end
+        TP.Disarm()
+        local lift = math.max(hum.HipHeight + root.Size.Y / 2, 3)
+        local pos = hit.Position + hit.Normal * 2 + Vector3.new(0, lift, 0)
+        moveTo(CFrame.new(pos) * root.CFrame.Rotation, "Moved to the point")
+    end
+
+    local function isPress(t)
+        return t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1
+    end
+    Root:Add(UIS.InputBegan:Connect(function(i, processed)
+        if not TP.armed or processed or not isPress(i.UserInputType) then return end
+        touches[i] = { x = i.Position.X, y = i.Position.Y, t = os.clock() }
+    end))
+    -- a camera drag is not a tap: require a short press that barely moved
+    Root:Add(UIS.InputEnded:Connect(function(i)
+        local s = touches[i]
+        if not s then return end
+        touches[i] = nil
+        if not TP.armed then return end
+        local dx, dy = i.Position.X - s.x, i.Position.Y - s.y
+        if dx * dx + dy * dy <= 144 and os.clock() - s.t <= 0.5 then
+            teleportToScreen(i.Position.X, i.Position.Y)
+        end
+    end))
+end
+
+-- 17. world visuals + hud -------------------------------------------------------------------------
+local MODULES = {
+    { "aim_on", "Aim assist" }, { "aim_trigger", "Triggerbot" }, { "esp_on", "Visuals" },
+    { "esp_chams", "Chams" }, { "move_fly", "Fly" }, { "move_infjump", "Infinite jump" },
+    { "move_speed_on", "Speed" }, { "move_jump_on", "Jump" }, { "cross_on", "Crosshair" },
+    { "fov_on", "FOV" }, { "fullbright", "Fullbright" }, { "nofog", "No fog" },
+    { "bot_esp", "Bot ESP" }, { "bot_aim", "Bot aim" }, { "aim_hard", "Hard lock" }, { "def_warn", "Aim warning" }, { "def_strafe", "Auto-strafe" }, { "def_spin", "Spin" },
+}
+
+local WORLD = {}
+do
+    local BLACK = Color3.new(0, 0, 0)
+
+    -- crosshair (GUI frames: works without the Drawing API, spins by rotating the holder)
+    local xh = make("Frame", {
+        Name = "Crosshair", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(160, 160), BackgroundTransparency = 1, Visible = false,
+    }, GUI)
+    local function xpiece(circle)
+        local f = make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, xh)
+        if circle then make("UICorner", { CornerRadius = UDim.new(1, 0) }, f) end
+        return f
+    end
+    local bars = { xpiece(), xpiece(), xpiece(), xpiece() }
+    for i = 1, 4 do outline(bars[i], BLACK, 1, 0.4) end
+    local dot = xpiece(true)
+    outline(dot, BLACK, 1, 0.4)
+    local ringF = xpiece(true)
+    ringF.BackgroundTransparency = 1
+    local ringS = outline(ringF, WHITE, 2, 0)
+    ringF.Position = UDim2.fromScale(0.5, 0.5)
+    dot.Position = UDim2.fromScale(0.5, 0.5)
+
+    local function applyCrosshair()
+        local on = Flags.cross_on
+        xh.Visible = on
+        if not on then
+            xh.Rotation = 0
+            return
+        end
+        local style, size, gap, th = Flags.cross_style, Flags.cross_size, Flags.cross_gap, Flags.cross_thick
+        local col = hexToColor(Flags.col_cross)
+        local half = gap + size * 0.5
+        local showBars = style == "Cross"
+        local pos = {
+            UDim2.new(0.5, 0, 0.5, -half), UDim2.new(0.5, 0, 0.5, half),
+            UDim2.new(0.5, -half, 0.5, 0), UDim2.new(0.5, half, 0.5, 0),
+        }
+        local sz = {
+            UDim2.fromOffset(th, size), UDim2.fromOffset(th, size),
+            UDim2.fromOffset(size, th), UDim2.fromOffset(size, th),
+        }
+        for i = 1, 4 do
+            local b = bars[i]
+            b.Visible = showBars
+            b.Position = pos[i]
+            b.Size = sz[i]
+            b.BackgroundColor3 = col
+        end
+        local ds = style == "Dot" and (th + 3) or (th + 2)
+        dot.Visible = style ~= "Cross"
+        dot.Size = UDim2.fromOffset(ds, ds)
+        dot.BackgroundColor3 = col
+        ringF.Visible = style == "Ring"
+        local diam = (size + gap) * 2
+        ringF.Size = UDim2.fromOffset(diam, diam)
+        ringS.Color = col
+        ringS.Thickness = th
+        if not Flags.cross_spin then xh.Rotation = 0 end
+    end
+
+    -- lighting: originals are saved per group and restored when the toggle goes off
+    local lightSaved = {}
+    local function applyLighting()
+        if Flags.fullbright then
+            if not lightSaved.fb then
+                lightSaved.fb = {
+                    Brightness = Lighting.Brightness, ClockTime = Lighting.ClockTime,
+                    GlobalShadows = Lighting.GlobalShadows, Ambient = Lighting.Ambient,
+                    OutdoorAmbient = Lighting.OutdoorAmbient,
+                }
+            end
+            Lighting.Brightness = 2
+            Lighting.ClockTime = 14
+            Lighting.GlobalShadows = false
+            Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+            Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+        elseif lightSaved.fb then
+            for k, v in pairs(lightSaved.fb) do Lighting[k] = v end
+            lightSaved.fb = nil
+        end
+        local atm = Lighting:FindFirstChildOfClass("Atmosphere")
+        if Flags.nofog then
+            if not lightSaved.fog then
+                lightSaved.fog = { FogEnd = Lighting.FogEnd }
+                if atm then lightSaved.atm = { Density = atm.Density, Haze = atm.Haze } end
+            end
+            Lighting.FogEnd = 1e6
+            if atm then atm.Density = 0; atm.Haze = 0 end
+        elseif lightSaved.fog then
+            Lighting.FogEnd = lightSaved.fog.FogEnd
+            if atm and lightSaved.atm then
+                atm.Density = lightSaved.atm.Density
+                atm.Haze = lightSaved.atm.Haze
+            end
+            lightSaved.fog, lightSaved.atm = nil, nil
+        end
+    end
+
+    -- watermark (top-left) and active-module list (top-right)
+    local wm = make("Frame", {
+        Name = "Watermark", Position = UDim2.fromOffset(14, 14), Size = UDim2.fromOffset(0, 28),
+        AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = T.ink, BackgroundTransparency = 0.12, BorderSizePixel = 0,
+    }, GUI)
+    round(wm, 8); outline(wm, T.line, 1, 0.2); pad(wm, 12, 0, 12, 0)
+    make("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 10),
+        VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
+    }, wm)
+    local wmBrand = label(wm, "DevilX", 13, T.accent, FONT_B)
+    wmBrand.Size = UDim2.fromOffset(0, 28); wmBrand.AutomaticSize = Enum.AutomaticSize.X; wmBrand.LayoutOrder = 1
+    onAccent(function(a) wmBrand.TextColor3 = a end)
+    local wmInfo = label(wm, "", 12, T.dim, FONT)
+    wmInfo.Size = UDim2.fromOffset(0, 28); wmInfo.AutomaticSize = Enum.AutomaticSize.X; wmInfo.LayoutOrder = 2
+
+    local modList = make("Frame", {
+        Name = "Modules", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 14),
+        Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY, BackgroundTransparency = 1,
+    }, GUI)
+    make("UIListLayout", {
+        Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder,
+        HorizontalAlignment = Enum.HorizontalAlignment.Right,
+    }, modList)
+
+    local lastSig
+    local function rebuildModules(force)
+        local active, sig = {}, Flags.hud_modules and "1" or "0"
+        for _, m in ipairs(MODULES) do
+            local on = Flags[m[1]] == true
+            sig = sig .. (on and "1" or "0")
+            if on then active[#active + 1] = m[2] end
+        end
+        if sig == lastSig and not force then return end
+        lastSig = sig
+        for _, c in ipairs(modList:GetChildren()) do
+            if c:IsA("Frame") then c:Destroy() end
+        end
+        if not Flags.hud_modules then return end
+        table.sort(active, function(a, b) return #a > #b end)
+        for i, nm in ipairs(active) do
+            local f = make("Frame", {
+                Size = UDim2.fromOffset(0, 20), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = T.ink,
+                BackgroundTransparency = 0.25, BorderSizePixel = 0, LayoutOrder = i,
+            }, modList)
+            round(f, 5); pad(f, 8, 0, 6, 0)
+            make("UIListLayout", {
+                FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+                VerticalAlignment = Enum.VerticalAlignment.Center, SortOrder = Enum.SortOrder.LayoutOrder,
+            }, f)
+            local l = label(f, nm, 12, T.text, FONT_B)
+            l.Size = UDim2.fromOffset(0, 20); l.AutomaticSize = Enum.AutomaticSize.X; l.LayoutOrder = 1
+            local bar = make("Frame", {
+                Size = UDim2.fromOffset(2, 12), BackgroundColor3 = T.accent, BorderSizePixel = 0, LayoutOrder = 2,
+            }, f)
+            round(bar, 1)
+        end
+    end
+    onAccent(function() rebuildModules(true) end)
+
+    local function getPing()
+        local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+        if ok and v then return math.floor(v + 0.5) end
+        return nil
+    end
+
+    -- one render-step does all per-frame world work; it reacts to flag changes through Rev
+    local seenRev, fpsAcc, fpsN, fps, lightT = -1, 0, 0, 60, 0
+    local origFov, lastFB, lastFog
+    local function onFlags()
+        applyCrosshair()
+        wm.Visible = Flags.hud_watermark
+        local cam = Workspace.CurrentCamera
+        if cam then
+            if Flags.fov_on then
+                if not origFov then origFov = cam.FieldOfView end
+            elseif origFov then
+                cam.FieldOfView = origFov
+                origFov = nil
+            end
+        end
+        if Flags.fullbright ~= lastFB or Flags.nofog ~= lastFog then
+            lastFB, lastFog = Flags.fullbright, Flags.nofog
+            pcall(applyLighting)
+        end
+        rebuildModules(false)
+    end
+    local function hudStep(dt)
+        fitWindow()
+        if Rev ~= seenRev then
+            seenRev = Rev
+            local ok, err = pcall(onFlags)
+            if not ok then warn("[DevilX] hud: " .. tostring(err)) end
+        end
+        fpsAcc, fpsN = fpsAcc + dt, fpsN + 1
+        if fpsAcc >= 0.5 then
+            fps = math.floor(fpsN / fpsAcc + 0.5)
+            fpsAcc, fpsN = 0, 0
+            if Flags.hud_watermark then
+                local p = getPing()
+                wmInfo.Text = fps .. " fps" .. (p and ("   " .. p .. " ms") or "")
+            end
+        end
+        if Flags.cross_on and Flags.cross_spin then xh.Rotation = (os.clock() * 90) % 360 end
+        if Flags.fov_on then
+            local cam = Workspace.CurrentCamera
+            if cam then cam.FieldOfView = Flags.fov_value end
+        end
+        if Flags.fullbright or Flags.nofog then
+            lightT = lightT + dt
+            if lightT > 1 then
+                lightT = 0
+                pcall(applyLighting)
+            end
+        end
+    end
+
+    function WORLD.Start()
+        pcall(function() RunService:UnbindFromRenderStep("DEVILX_HUD") end)
+        RunService:BindToRenderStep("DEVILX_HUD", Enum.RenderPriority.Camera.Value + 2, hudStep)
+    end
+    function WORLD.Destroy()
+        pcall(function() RunService:UnbindFromRenderStep("DEVILX_HUD") end)
+        Flags.fullbright, Flags.nofog = false, false
+        pcall(applyLighting)
+        local cam = Workspace.CurrentCamera
+        if cam and origFov then cam.FieldOfView = origFov end
+    end
+end
+
+-- 18. config --------------------------------------------------------------------------------------------
+local CONFIG = {}
+function CONFIG.Save()
+    if not CAP.files then
+        notify("Config", "This executor has no file API", "bad")
+        return
+    end
+    local dump = {}
+    for k in pairs(Defaults) do
+        local v = Flags[k]
+        local t = type(v)
+        if t == "number" or t == "boolean" or t == "string" then dump[k] = v end
+    end
+    local ok, json = pcall(HttpService.JSONEncode, HttpService, dump)
+    if not ok then
+        notify("Config", "Could not encode settings", "bad")
+        return
+    end
+    local wrote = pcall(writefile, CONFIG_FILE, json)
+    notify("Config", wrote and ("Saved to " .. CONFIG_FILE) or "Write failed", wrote and "good" or "bad")
+end
+
+function CONFIG.Load()
+    if not CAP.files then
+        notify("Config", "This executor has no file API", "bad")
+        return
+    end
+    local file = isfile(CONFIG_FILE) and CONFIG_FILE or (isfile(LEGACY_CONFIG) and LEGACY_CONFIG or nil)
+    if not file then
+        notify("Config", "No saved config yet - tap Save first", "bad")
+        return
+    end
+    local ok, raw = pcall(readfile, file)
+    local ok2, data = false, nil
+    if ok and raw then ok2, data = pcall(HttpService.JSONDecode, HttpService, raw) end
+    if not ok2 or type(data) ~= "table" then
+        notify("Config", "Config file is unreadable", "bad")
+        return
+    end
+    -- pass 1 sets every value silently, pass 2 runs callbacks once everything is in place
+    local applied = {}
+    for k, v in pairs(data) do
+        local def = Defaults[k]
+        if def ~= nil and type(v) == type(def) then
+            setControl(k, v, true)
+            applied[#applied + 1] = k
+        end
+    end
+    for _, k in ipairs(applied) do
+        local c = Controls[k]
+        if c and c.cb then pcall(c.cb, Flags[k]) end
+    end
+    notify("Config", "Loaded " .. #applied .. " settings", "good")
+end
+
+function CONFIG.Reset()
+    local keys = {}
+    for k in pairs(Defaults) do keys[#keys + 1] = k end
+    for _, k in ipairs(keys) do setControl(k, Defaults[k], true) end
+    for _, k in ipairs(keys) do
+        local c = Controls[k]
+        if c and c.cb then pcall(c.cb, Flags[k]) end
+    end
+    notify("Config", "Every setting is back to its default", "good")
+end
+
+function CONFIG.Delete()
+    if CAP.files and type(delfile) == "function" and isfile(CONFIG_FILE) then
+        pcall(delfile, CONFIG_FILE)
+        notify("Config", "Saved config deleted", "good")
+    else
+        notify("Config", "Nothing to delete", "off")
+    end
+end
+
+-- 19. unload ---------------------------------------------------------------------------------------------
+local function Unload()
+    pcall(AIM.Stop)
+    pcall(DEF.Stop)
+    pcall(BOT.Stop)
+    pcall(ESP.Destroy)
+    pcall(MOVE.StopAll)
+    pcall(TP.Disarm)
+    pcall(JOY.Show, false)
+    pcall(JOY.ShowJump, false)
+    pcall(WORLD.Destroy)
+    for _, r in pairs(Recs) do
+        if r.conn then r.conn:Disconnect() end
+        wipeDrawings(r)
+    end
+    Recs = {}
+    Root:Clean()
+    env.DEVILX, env.DEVILX_Unload, env.DEVILX_UI = nil, nil, nil
+end
+
+-- 20. menu -----------------------------------------------------------------------------------------------------
+local function onOff(name, onFn, offFn)
+    return function(v)
+        if v then
+            if onFn then onFn() end
+        elseif offFn then
+            offFn()
+        end
+        notify(name, v and "Enabled" or "Disabled", v and "good" or "off", 1.3)
+    end
+end
+local function syncJoy() JOY.Show(Flags.aim_trigger or Flags.joy_manual) end
+
+local cbAim = onOff("Aim assist", AIM.Start, AIM.Stop)
+local cbEsp = onOff("Visuals", function()
+    if not CAP.drawing then
+        notify("Drawing API missing", "Boxes and text are off; chams still work", "bad", 3.5)
+    end
+    ESP.Refresh()
+end, ESP.Refresh)
+local function cbBot() BOT.Refresh(); ESP.Refresh() end
+local cbBotEsp = onOff("Bot ESP", cbBot, cbBot)
+local cbBotAim = onOff("Aim at bots", BOT.Refresh, BOT.Refresh)
+local function cbFly(v)
+    if MOVE.SetFly(v) == false then
+        setControl("move_fly", false, true)
+        return
+    end
+    notify("Fly", v and "Enabled" or "Disabled", v and "good" or "off", 1.3)
+end
+
+local pMain = addTab("Main", "main")
+local pAim  = addTab("Aim", "aim")
+local pEsp  = addTab("ESP", "esp")
+local pBots = addTab("Bots", "bots")
+local pWorld = addTab("World", "world")
+local pMove = addTab("Move", "move")
+local pTp   = addTab("Teleport", "tp")
+local pSet  = addTab("Settings", "set")
+
+-- Main
+Section(pMain, "Modules")
+Toggle(pMain, "Aim assist", "aim_on", false, cbAim)
+Toggle(pMain, "Visuals (ESP)", "esp_on", false, cbEsp)
+Toggle(pMain, "Fly", "move_fly", false, cbFly)
+Toggle(pMain, "Show bots (ESP)", "bot_esp", false, cbBotEsp)
+Toggle(pMain, "Aim at bots", "bot_aim", false, cbBotAim)
+Toggle(pMain, "Spin", "def_spin", false, function() DEF.Refresh() end)
+Label(pMain, "Menu: tap the D bubble (drag it anywhere) or press RightShift. Settings are in the tabs on the left; Settings > Config saves them to " .. CONFIG_FILE .. ".")
+
+-- Aim
+Section(pAim, "Aim assist")
+Toggle(pAim, "Aim assist", "aim_on", false, cbAim)
+Segmented(pAim, "Method", "aim_method", { { "Camera", "camera" }, { "Mouse", "mouse" } }, "camera", function(v)
+    if v == "mouse" and not CAP.mouse then
+        notify("Mouse method unavailable", "This executor has no mousemoverel - using camera", "bad", 3)
+        setControl("aim_method", "camera", true)
+    end
+end)
+Segmented(pAim, "Target part", "aim_part", { { "Head", "Head" }, { "Chest", "UpperTorso" }, { "Root", "HumanoidRootPart" } }, "Head")
+Segmented(pAim, "Priority", "aim_priority", { { "Crosshair", "crosshair" }, { "Distance", "distance" }, { "Health", "health" } }, "crosshair")
+
+Section(pAim, "Targeting")
+Toggle(pAim, "360° mode", "aim_360", false)
+Toggle(pAim, "Team check", "aim_team", true)
+Toggle(pAim, "Alive check", "aim_alive", true)
+Toggle(pAim, "Wall check", "aim_wall", false)
+Toggle(pAim, "Re-check wall while locked", "aim_wall_hold", true)
+Slider(pAim, "FOV radius", "aim_fov", 10, 400, 90, 5, " px")
+Slider(pAim, "Max distance", "aim_max_dist", 50, 2000, 500, 10)
+Toggle(pAim, "Show FOV ring", "aim_show_fov", true)
+Toggle(pAim, "Ring follows screen centre", "aim_ignore_mouse", true)
+
+Section(pAim, "Smoothing")
+Slider(pAim, "Smoothness", "aim_smooth", 1, 100, 30, 1)
+Slider(pAim, "Jitter", "aim_jitter", 0, 20, 0, 1)
+Slider(pAim, "Mouse gain (mouse method)", "aim_gain", 0.1, 3, 1, 0.1)
+
+Section(pAim, "Lock")
+Toggle(pAim, "Hard lock", "aim_hard", false)
+Toggle(pAim, "Freeze mouse look while locked", "aim_hard_block", true)
+Label(pAim, "Hard lock puts the camera exactly on the target every frame and keeps the target even outside the FOV ring. It ignores smoothness and jitter. With the Mouse method it pulls at full strength but cannot be pixel-exact.")
+
+Section(pAim, "Prediction")
+Slider(pAim, "Lead time", "aim_prediction", 0, 0.5, 0.05, 0.01, " s")
+Slider(pAim, "Ping compensation", "aim_ping_comp", 0, 2, 0.5, 0.1)
+Toggle(pAim, "Gravity compensation", "aim_gravity_comp", false)
+
+Section(pAim, "Triggerbot")
+Toggle(pAim, "Triggerbot", "aim_trigger", false, syncJoy)
+Slider(pAim, "Trigger radius", "aim_trigger_thresh", 1, 30, 5, 1, " px")
+Slider(pAim, "Trigger delay", "aim_trigger_delay", 0, 300, 50, 5, " ms")
+Slider(pAim, "Trigger jitter", "aim_trigger_jitter", 0, 100, 20, 5, " ms")
+Label(pAim, "Triggerbot fires only while aim assist holds a target. Like v5.1 it also shows the on-screen joystick.")
+
+Section(pAim, "Defense")
+Toggle(pAim, "Aim warning", "def_warn", false, function() DEF.Refresh() end)
+Slider(pAim, "Warning range", "def_range", 50, 600, 300, 10)
+Slider(pAim, "Aim tolerance", "def_radius", 2, 15, 6, 1, " studs")
+Toggle(pAim, "Auto-strafe when aimed at", "def_strafe", false, function() DEF.Refresh() end)
+Label(pAim, "A warning appears when another player's head points at you. It only works in games that replicate head direction. Auto-strafe side-steps while you stand still; on a phone it needs the on-screen joystick (Move tab). Neither is a guarantee against being hit.")
+
+Section(pAim, "Spin")
+Toggle(pAim, "Spin", "def_spin", false, function() DEF.Refresh() end)
+Segmented(pAim, "Direction", "def_spin_mode", { { "Right", "cw" }, { "Left", "ccw" }, { "Switch", "switch" } }, "cw")
+Slider(pAim, "Spin speed", "def_spin_speed", 90, 3600, 720, 30, " °/s")
+Toggle(pAim, "Only while aimed at", "def_spin_alert", false)
+Label(pAim, "Spin turns your own character around its axis; others see it spin. In first person or shift-lock the camera turns with it. It pauses while you fly and gives AutoRotate back when switched off. It does not guarantee that shots miss.")
+
+-- ESP
+Section(pEsp, "Players")
+Toggle(pEsp, "Enable visuals", "esp_on", false, cbEsp)
+Toggle(pEsp, "Box", "esp_box", true)
+Segmented(pEsp, "Box style", "esp_box_style", { { "Full", "Full" }, { "Corner", "Corner" } }, "Full")
+Toggle(pEsp, "Filled box", "esp_fill", false)
+Toggle(pEsp, "Names", "esp_names", true)
+Toggle(pEsp, "Distance", "esp_dist", true)
+Toggle(pEsp, "Health bar", "esp_health", true)
+Toggle(pEsp, "Health number", "esp_hptext", false)
+Toggle(pEsp, "Held tool", "esp_tool", false)
+Toggle(pEsp, "Head dot", "esp_head", false)
+Toggle(pEsp, "Snaplines", "esp_tracer", false)
+Segmented(pEsp, "Snapline origin", "esp_origin", { { "Bottom", "Bottom" }, { "Center", "Center" }, { "Top", "Top" } }, "Bottom")
+Toggle(pEsp, "Skeleton", "esp_skel", false)
+Toggle(pEsp, "Team check", "esp_team", true)
+Toggle(pEsp, "Only when visible", "esp_visible", false)
+Toggle(pEsp, "Use team colours", "esp_teamcol", false)
+Toggle(pEsp, "Rainbow", "esp_rainbow", false)
+
+Section(pEsp, "Look")
+Slider(pEsp, "Max distance", "esp_maxdist", 100, 3000, 1500, 50)
+Slider(pEsp, "Line thickness", "esp_thick", 1, 4, 1, 1)
+Slider(pEsp, "Opacity", "esp_alpha", 20, 100, 90, 5, "%")
+Slider(pEsp, "Fill opacity", "esp_fill_alpha", 5, 60, 18, 1, "%")
+Slider(pEsp, "Skeleton range", "esp_skel_dist", 50, 500, 200, 10)
+
+Section(pEsp, "Projection offset")
+Label(pEsp, "On some phones the 3D to 2D projection is shifted by the device insets. If boxes sit off the players, nudge them here.")
+Slider(pEsp, "Offset X", "esp_offx", -80, 80, 34, 1, " px")
+Slider(pEsp, "Offset Y", "esp_offy", -80, 80, -35, 1, " px")
+
+Section(pEsp, "Chams")
+Toggle(pEsp, "Chams", "esp_chams", false)
+Toggle(pEsp, "See through walls", "esp_chams_xray", true)
+Slider(pEsp, "Fill opacity", "esp_chams_alpha", 0, 100, 45, 5, "%")
+Slider(pEsp, "Outline opacity", "esp_chams_out", 0, 100, 100, 5, "%")
+Slider(pEsp, "Max players", "esp_chams_max", 1, 25, 15, 1)
+Label(pEsp, "Roblox shows at most 31 Highlights at once, and the game's own count toward that. Only the nearest players get chams.")
+
+Section(pEsp, "Items")
+Toggle(pEsp, "Item ESP", "esp_items", false)
+Input(pEsp, "Name contains", "esp_items_filter", "crate,weapon,ammo,tool", "comma separated")
+Slider(pEsp, "Item range", "esp_items_dist", 50, 1500, 400, 10)
+
+Section(pEsp, "Off-screen arrows")
+Toggle(pEsp, "Arrows", "esp_arrows", false)
+Slider(pEsp, "Arrow radius", "esp_arrow_radius", 60, 240, 110, 5)
+Slider(pEsp, "Arrow size", "esp_arrow_size", 8, 24, 14, 1)
+
+-- Bots
+Section(pBots, "Detection")
+Toggle(pBots, "Detect bots", "bot_scan", false, function() BOT.Refresh() end)
+local botStatus = Label(pBots, "Detection is off. Turn on any bot option to start scanning.")
+Input(pBots, "Ignore names containing", "bot_exclude", "", "e.g. pet, dummy", function() BOT.Rescan() end)
+Label(pBots, "A bot is any Humanoid model that belongs to no player. Use the ignore list for pets, dummies or shop NPCs.")
+BOT.onChange = function(n)
+    if not BOT.on then
+        botStatus.Text = "Detection is off. Turn on any bot option to start scanning."
+    elseif n == 0 then
+        botStatus.Text = "Scanning... no bots found yet."
+    else
+        local nm = BOT.Names(3)
+        botStatus.Text = "Bots found: " .. n .. " (" .. table.concat(nm, ", ") .. (n > #nm and ", ..." or "") .. ")"
+    end
+end
+
+Section(pBots, "Show bots")
+Toggle(pBots, "Show bots (ESP)", "bot_esp", false, cbBotEsp)
+Toggle(pBots, "Box", "bot_box", true)
+Toggle(pBots, "Names", "bot_names", true)
+Toggle(pBots, "Distance", "bot_dist", true)
+Toggle(pBots, "Health bar", "bot_health", true)
+Toggle(pBots, "Snaplines", "bot_tracer", false)
+Toggle(pBots, "Skeleton", "bot_skel", false)
+Toggle(pBots, "Chams", "bot_chams", false)
+Slider(pBots, "Max distance", "bot_maxdist", 100, 3000, 800, 50)
+ColorPicker(pBots, "Bot colour", "col_bot", "#FFA94D")
+Label(pBots, "Bots use the box style, thickness and opacity from the ESP tab.")
+
+Section(pBots, "Aim")
+Toggle(pBots, "Aim at bots", "bot_aim", false, cbBotAim)
+Toggle(pBots, "Aim at players", "aim_players", true)
+Toggle(pBots, "Triggerbot fires on bots", "bot_trigger", true)
+Label(pBots, "FOV, wall check, priority and hard lock from the Aim tab apply to bots as well.")
+
+Section(pBots, "Defense")
+Toggle(pBots, "Warn when bots aim at me", "bot_warn", false, function() BOT.Refresh() end)
+Label(pBots, "Works together with Aim warning in the Aim tab.")
+
+-- World
+Section(pWorld, "Crosshair")
+Toggle(pWorld, "Custom crosshair", "cross_on", false)
+Segmented(pWorld, "Style", "cross_style", { { "Cross", "Cross" }, { "Dot", "Dot" }, { "Ring", "Ring" } }, "Cross")
+Slider(pWorld, "Size", "cross_size", 4, 40, 10, 1)
+Slider(pWorld, "Gap", "cross_gap", 0, 20, 4, 1)
+Slider(pWorld, "Thickness", "cross_thick", 1, 4, 2, 1)
+Toggle(pWorld, "Spin", "cross_spin", false)
+
+Section(pWorld, "Camera")
+Toggle(pWorld, "FOV changer", "fov_on", false)
+Slider(pWorld, "Field of view", "fov_value", 40, 120, 90, 1)
+
+Section(pWorld, "Lighting")
+Toggle(pWorld, "Fullbright", "fullbright", false)
+Toggle(pWorld, "Remove fog", "nofog", false)
+
+Section(pWorld, "Overlay")
+Toggle(pWorld, "Watermark", "hud_watermark", true)
+Toggle(pWorld, "Active module list", "hud_modules", true)
+
+-- Move
+Section(pMove, "Fly")
+Toggle(pMove, "Fly", "move_fly", false, cbFly)
+Slider(pMove, "Fly speed", "fly_speed", 10, 900, 60, 5)
+Toggle(pMove, "Fly where the camera looks", "fly_pitch", false)
+Label(pMove, "The up and down buttons appear on the right while flying.")
+
+Section(pMove, "Jump")
+Toggle(pMove, "Infinite jump", "move_infjump", false, function(v) MOVE.SetInfJump(v) end)
+Toggle(pMove, "Override jump power", "move_jump_on", false, function() MOVE.Refresh() end)
+Slider(pMove, "Jump power", "move_jumppower", 50, 900, 100, 5, nil, function() MOVE.Refresh() end)
+
+Section(pMove, "Speed")
+Toggle(pMove, "Override walk speed", "move_speed_on", false, function() MOVE.Refresh() end)
+Slider(pMove, "Walk speed", "move_speed", 16, 900, 32, 2, nil, function() MOVE.Refresh() end)
+
+Section(pMove, "Controls")
+Toggle(pMove, "On-screen joystick", "joy_manual", false, syncJoy)
+Toggle(pMove, "On-screen jump button", "joy_jump", false, function(v) JOY.ShowJump(v) end)
+Label(pMove, "The joystick replaces the native stick while it is shown. Turning it off gives the native controls back. The native jump button hides with them, so turn on the jump button above.")
+
+-- Teleport
+do
+    Section(pTp, "Point")
+    Button(pTp, "Tap a point to teleport", TP.Arm)
+    Button(pTp, "Save my current point", TP.Save)
+    Button(pTp, "Teleport to saved point", TP.ToSaved)
+
+    Section(pTp, "Players")
+    Button(pTp, "Teleport to nearest player", TP.Nearest)
+    Toggle(pTp, "Skip teammates (nearest)", "tp_team", false)
+
+    Section(pTp, "Selected player")
+    local status = Label(pTp, "Nobody selected")
+    Button(pTp, "Teleport to selected player", function()
+        TP.ToPlayer(TP.selected and Players:GetPlayerByUserId(TP.selected))
+    end)
+    local refreshOrder = nextOrder(pTp)
+    local list = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1, LayoutOrder = nextOrder(pTp),
+    }, pTp)
+    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+
+    local rows = {}
+    local function paint()
+        for id, b in pairs(rows) do
+            local on = id == TP.selected
+            b.BackgroundColor3 = on and T.accent or T.row
+            b.TextColor3 = on and WHITE or T.text
+        end
+        local p = TP.selected and Players:GetPlayerByUserId(TP.selected)
+        status.Text = p and ("Selected: " .. p.DisplayName .. " (@" .. p.Name .. ")") or "Nobody selected"
+    end
+    local function refresh()
+        for _, b in pairs(rows) do b:Destroy() end
+        rows = {}
+        local mine = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+        local all = Players:GetPlayers()
+        table.sort(all, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+        local order, found = 0, false
+        for _, p in ipairs(all) do
+            if p ~= LP then
+                order = order + 1
+                local root, why = TP.PartsOf(p)
+                local info = why or ""
+                if root and mine then info = string.format("%.0f studs", (root.Position - mine.Position).Magnitude) end
+                local b = make("TextButton", {
+                    Size = UDim2.new(1, 0, 0, 30), BorderSizePixel = 0, AutoButtonColor = false, LayoutOrder = order,
+                    Font = FONT, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd,
+                    Text = p.DisplayName .. "  (@" .. p.Name .. ")  " .. info,
+                }, list)
+                round(b, 8)
+                local id = p.UserId
+                rows[id] = b
+                if id == TP.selected then found = true end
+                b.Activated:Connect(function()
+                    TP.selected = id
+                    paint()
+                end)
+            end
+        end
+        if not found then TP.selected = nil end
+        paint()
+    end
+    do
+        local b = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = T.off, BorderSizePixel = 0, AutoButtonColor = false,
+            Text = "Refresh player list", Font = FONT_B, TextSize = 12, TextColor3 = T.text, LayoutOrder = refreshOrder,
+        }, pTp)
+        round(b, 8)
+        Root:Add(b.Activated:Connect(refresh))
+    end
+    onAccent(paint)
+    Root:Add(Players.PlayerAdded:Connect(function() task.defer(refresh) end))
+    Root:Add(Players.PlayerRemoving:Connect(function() task.defer(refresh) end))
+    Root:Add(Tabs["Teleport"].btn.Activated:Connect(refresh))
+    refresh()
+end
+
+-- Settings
+Section(pSet, "Theme")
+ColorPicker(pSet, "Accent colour", "col_accent", "#FF385C", function(c) setAccent(c) end)
+Presets(pSet, "Accent presets", "col_accent", { "#FF385C", "#8F7BFF", "#4ADE80", "#FBBF24", "#38BDF8" })
+
+Section(pSet, "Colours")
+ColorPicker(pSet, "Box and names", "col_box", "#FF4D5E")
+ColorPicker(pSet, "Snaplines", "col_tracer", "#FFC83C")
+ColorPicker(pSet, "Skeleton", "col_skel", "#FFFFFF")
+ColorPicker(pSet, "Chams fill", "col_chams", "#8F7BFF")
+ColorPicker(pSet, "Chams outline", "col_chams_out", "#FFFFFF")
+ColorPicker(pSet, "Arrows", "col_arrow", "#FF4D5E")
+ColorPicker(pSet, "Items", "col_items", "#FFE066")
+ColorPicker(pSet, "FOV ring", "col_fov", "#FFFFFF")
+ColorPicker(pSet, "Crosshair", "col_cross", "#FFFFFF")
+
+Section(pSet, "Config")
+Button(pSet, "Save settings", CONFIG.Save)
+Button(pSet, "Load settings", CONFIG.Load)
+Button(pSet, "Reset to defaults", CONFIG.Reset)
+Button(pSet, "Delete saved file", CONFIG.Delete, true)
+
+Section(pSet, "This executor")
+Chip(pSet, "Drawing API", CAP.drawing)
+Chip(pSet, "mousemoverel", CAP.mouse)
+Chip(pSet, "gethui", CAP.hui)
+Chip(pSet, "File API", CAP.files)
+Chip(pSet, "VirtualInputManager", CAP.vim)
+
+Section(pSet, "Hub")
+Button(pSet, "Unload DevilX", Unload, true)
+
+-- 21. start ------------------------------------------------------------------------------------------------------
+Window.ZIndex = 10
+Launcher.ZIndex = 20
+WORLD.Start()
+env.DEVILX = { Version = VERSION, Flags = Flags, Unload = Unload }
+env.DEVILX_Unload = Unload
+setMenu(true)
+notify("DevilX v" .. VERSION, "Tap the D bubble or press RightShift to show or hide the menu", "info", 3)
+if not CAP.drawing then
+    task.delay(0.4, function()
+        notify("Drawing API missing", "ESP boxes and text need it; chams and the HUD still work", "bad", 4)
+    end)
+end
+print("[DevilX] v" .. VERSION .. " loaded | drawing=" .. tostring(CAP.drawing) .. " mouse=" .. tostring(CAP.mouse))
+
+end
+
+local __ok, __err = xpcall(__devilx_main, function(e)
+    return tostring(e) .. "\n" .. tostring(debug.traceback())
+end)
+if not __ok then
+    warn("[DevilX] FAILED TO START:\n" .. tostring(__err))
+    print("[DevilX] FAILED TO START:\n" .. tostring(__err))
+    pcall(function()
+        local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui", 5)
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "DEVILX_ERR"
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 1000
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1, -20, 0, 170)
+        l.Position = UDim2.fromOffset(10, 10)
+        l.BackgroundColor3 = Color3.fromRGB(45, 12, 12)
+        l.TextColor3 = Color3.new(1, 1, 1)
+        l.TextSize = 12
+        l.TextWrapped = true
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.TextYAlignment = Enum.TextYAlignment.Top
+        l.Text = "DevilX failed to start:\n" .. string.sub(tostring(__err), 1, 700)
+        l.Parent = gui
+        gui.Parent = pg
+    end)
+end
