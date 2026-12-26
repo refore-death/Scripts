@@ -1,7 +1,7 @@
-print("[DevilX] v6.4 starting...")
+print("[DevilX] v6.5 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v6.4  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v6.5  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "6.4"
+local VERSION     = "6.5"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -126,6 +126,61 @@ end
 
 local function isTeammate(plr)
     return LP.Team ~= nil and plr.Team == LP.Team
+end
+
+-- small JSON files (profiles, whitelist, teleport points)
+local function readJson(file)
+    if not CAP.files or not isfile(file) then return nil end
+    local ok, raw = pcall(readfile, file)
+    if not ok or not raw then return nil end
+    local ok2, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if ok2 and type(data) == "table" then return data end
+    return nil
+end
+local function writeJson(file, data)
+    if not CAP.files then return false end
+    local ok, raw = pcall(HttpService.JSONEncode, HttpService, data)
+    if not ok then return false end
+    return (pcall(writefile, file, raw))
+end
+
+-- whitelist: UserIds that aim, triggerbot and the warning ignore; kept across games
+local WL = { ids = {}, onChange = nil }
+do
+    local FILE = "devilx_whitelist.json"
+    local data = readJson(FILE)
+    if data and type(data.ids) == "table" then
+        for id, name in pairs(data.ids) do
+            local n = tonumber(id)
+            if n then WL.ids[n] = tostring(name) end
+        end
+    end
+    local function save()
+        local out = {}
+        for id, name in pairs(WL.ids) do out[tostring(id)] = name end
+        writeJson(FILE, { ids = out })
+        if WL.onChange then WL.onChange() end
+    end
+    function WL.Has(plr)
+        local id = plr.UserId
+        return id ~= nil and WL.ids[id] ~= nil
+    end
+    function WL.Protects(plr)
+        return Flags.wl_on == true and WL.Has(plr)
+    end
+    function WL.Toggle(plr)
+        if WL.ids[plr.UserId] then WL.ids[plr.UserId] = nil else WL.ids[plr.UserId] = plr.Name end
+        save()
+    end
+    function WL.Clear()
+        WL.ids = {}
+        save()
+    end
+    function WL.Count()
+        local n = 0
+        for _ in pairs(WL.ids) do n = n + 1 end
+        return n
+    end
 end
 
 -- 6. theme ---------------------------------------------------------------------------
@@ -918,6 +973,52 @@ local function Button(page, name, cb, danger)
         local ok, err = pcall(cb)
         if not ok then warn("[DevilX] " .. name .. ": " .. tostring(err)) end
     end))
+    return b
+end
+
+-- destructive actions need a second tap within 3 seconds
+local function ConfirmButton(page, text, action)
+    local armedAt
+    local b
+    b = Button(page, text, function()
+        if armedAt and os.clock() - armedAt < 3 then
+            armedAt = nil
+            b.Text = text
+            action()
+        else
+            armedAt = os.clock()
+            b.Text = "Tap again to confirm"
+            task.delay(3, function()
+                if armedAt and os.clock() - armedAt >= 3 then
+                    armedAt = nil
+                    b.Text = text
+                end
+            end)
+        end
+    end, true)
+end
+
+-- a block of selectable rows that can be refilled: items = { { text, highlighted, onTap }, ... }
+local function RowList(page)
+    local holder = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        LayoutOrder = nextOrder(page),
+    }, page)
+    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
+    return function(items)
+        for _, c in ipairs(holder:GetChildren()) do
+            if c:IsA("TextButton") then c:Destroy() end
+        end
+        for i, it in ipairs(items) do
+            local b = make("TextButton", {
+                Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = it[2] and T.accent or T.row, BorderSizePixel = 0,
+                Text = it[1], Font = FONT, TextSize = 12, TextColor3 = it[2] and WHITE or T.text,
+                AutoButtonColor = false, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = i,
+            }, holder)
+            round(b, 8)
+            b.Activated:Connect(it[3])
+        end
+    end
 end
 
 local function Chip(page, name, ok, hint)
@@ -1044,7 +1145,7 @@ local function buildESP()
         items = f.esp_items, itemFilter = f.esp_items_filter, itemDist = f.esp_items_dist,
         colBox = hexToColor(f.col_box), colTracer = hexToColor(f.col_tracer), colSkel = hexToColor(f.col_skel),
         colChams = hexToColor(f.col_chams), colChamsOut = hexToColor(f.col_chams_out),
-        colArrow = hexToColor(f.col_arrow), colItems = hexToColor(f.col_items),
+        colArrow = hexToColor(f.col_arrow), colItems = hexToColor(f.col_items), colWl = hexToColor(f.col_wl),
     }
 end
 
@@ -1225,7 +1326,9 @@ do
     end
 
     local function espPlayer(plr, r, cfg, cam, vp, camPos, now)
-        if not cfg.on then return hideAll(r) end
+        if not cfg.on or r.culled then return hideAll(r) end
+        local wl = not r.isBot and WL.Protects(plr)
+        if wl and Flags.wl_hide then return hideAll(r) end
         local hum, root, head = liveParts(r)
         if not hum or hum.Health <= 0 then return hideAll(r) end
         if cfg.team and isTeammate(plr) then return hideAll(r) end
@@ -1243,6 +1346,7 @@ do
 
         local col = cfg.colBox
         if cfg.rainbow then col = rainbow elseif cfg.teamColors then col = plr.TeamColor.Color end
+        if wl then col = cfg.colWl end
         local ox, oy = cfg.offX, cfg.offY
 
         local rv = cam:WorldToViewportPoint(rp)
@@ -1263,7 +1367,7 @@ do
                 tri.PointA = Vector2.new(ax + ca * sz, ay + sa * sz)
                 tri.PointB = Vector2.new(ax + math.cos(ang + 2.5) * sz, ay + math.sin(ang + 2.5) * sz)
                 tri.PointC = Vector2.new(ax + math.cos(ang - 2.5) * sz, ay + math.sin(ang - 2.5) * sz)
-                tri.Color = cfg.colArrow
+                tri.Color = wl and col or cfg.colArrow
                 txt.Position = Vector2.new(ax + ca * (sz + 12), ay + sa * (sz + 8))
                 txt.Text = math.floor(dist) .. "m"
                 show(g, true)
@@ -1338,7 +1442,12 @@ do
             local g = grp(r, "name", bName)
             if g then
                 local t = g.o[1]
-                if not g.init then g.init = true; t.Text = (r.isBot and "[BOT] " or "") .. plr.Name end
+                local tag = wl and "[WL] " or (r.isBot and "[BOT] " or "")
+                if g.tag ~= tag then
+                    g.tag = tag
+                    t.Text = tag .. plr.Name
+                end
+                t.Color = wl and col or WHITE
                 t.Position = Vector2.new(G.cx, y - 16)
                 show(g, true)
             end
@@ -1416,7 +1525,7 @@ do
                 local bg, ln = g.o[1], g.o[2]
                 bg.From = from; bg.To = to; bg.Thickness = cfg.thick + 2
                 ln.From = from; ln.To = to; ln.Thickness = cfg.thick
-                ln.Color = cfg.rainbow and rainbow or cfg.colTracer; ln.Transparency = cfg.alpha
+                ln.Color = wl and col or (cfg.rainbow and rainbow or cfg.colTracer); ln.Transparency = cfg.alpha
                 show(g, true)
             end
         else hide(r, "snap") end
@@ -1430,7 +1539,7 @@ do
                     local p = parts[i]
                     if p.Parent then pts[i] = cam:WorldToViewportPoint(p.Position) else pts[i] = false end
                 end
-                local scol = cfg.rainbow and rainbow or cfg.colSkel
+                local scol = wl and col or (cfg.rainbow and rainbow or cfg.colSkel)
                 for i = 1, g.n do
                     local ln = lines[i]
                     local lk = links[i]
@@ -1467,7 +1576,7 @@ do
         table.clear(chamList)
         for plr, r in pairs(Recs) do
             local c = r.isBot and bcfg or cfg
-            if c.on and c.chams then
+            if c.on and c.chams and not r.culled and not (Flags.wl_hide and not r.isBot and WL.Protects(plr)) then
                 local hum, root = liveParts(r)
                 if hum and hum.Health > 0 and not (c.team and isTeammate(plr)) then
                     local d = (camPos - root.Position).Magnitude
@@ -1498,8 +1607,9 @@ do
             end
             if hl then
                 if hl.Adornee ~= r.char then hl.Adornee = r.char end
-                hl.FillColor = c.colChams
-                hl.OutlineColor = c.colChamsOut
+                local wl = not r.isBot and WL.Protects(plr)
+                hl.FillColor = wl and c.colWl or c.colChams
+                hl.OutlineColor = wl and c.colWl or c.colChamsOut
                 hl.FillTransparency = 1 - c.chamsFill
                 hl.OutlineTransparency = 1 - c.chamsOut
                 hl.DepthMode = c.chamsXray and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
@@ -1626,6 +1736,37 @@ do
         end
     end
 
+    -- "nearest N" limit: ranked a few times per second, players and bots separately
+    local lastRank, rankP, rankB = 0, {}, {}
+    local function cull(list, limit)
+        table.sort(list, function(a, b) return a.d < b.d end)
+        for n = limit + 1, #list do list[n].r.culled = true end
+    end
+    local function rank(cfg, bcfg, camPos)
+        local limP = Flags.esp_limit_on and Flags.esp_limit
+        local limB = Flags.bot_limit_on and Flags.bot_limit
+        table.clear(rankP)
+        table.clear(rankB)
+        for plr, r in pairs(Recs) do
+            r.culled = false
+            local c = r.isBot and bcfg or cfg
+            local lim = limP
+            if r.isBot then lim = limB end
+            if lim and c.on and not (Flags.wl_hide and not r.isBot and WL.Protects(plr)) then
+                local hum, root = liveParts(r)
+                if hum and hum.Health > 0 and not (c.team and isTeammate(plr)) then
+                    local d = (camPos - root.Position).Magnitude
+                    if d <= c.maxDist then
+                        local list = r.isBot and rankB or rankP
+                        list[#list + 1] = { r = r, d = d }
+                    end
+                end
+            end
+        end
+        if limP then cull(rankP, limP) end
+        if limB then cull(rankB, limB) end
+    end
+
     local function step()
         local cam = Workspace.CurrentCamera
         if not cam then return end
@@ -1633,6 +1774,11 @@ do
         local bcfg = cached("botesp", buildBotESP)
         local vp, camPos, now = cam.ViewportSize, cam.CFrame.Position, os.clock()
         rainbow = Color3.fromHSV((now * 0.25) % 1, 0.9, 1)
+        if now - lastRank > 0.2 then
+            lastRank = now
+            local ok, err = pcall(rank, cfg, bcfg, camPos)
+            if not ok then report(err) end
+        end
         for plr, r in pairs(Recs) do
             if now >= (r.backoff or 0) then
                 local ok, err = pcall(espPlayer, plr, r, r.isBot and bcfg or cfg, cam, vp, camPos, now)
@@ -1849,6 +1995,7 @@ do
         elseif not cfg.players then
             return false
         end
+        if not r.isBot and WL.Protects(r.plr) then return false end
         if cfg.team and isTeammate(r.plr) then return false end
         return true
     end
@@ -2269,7 +2416,8 @@ do
         local myPos = myRoot.Position
         for plr, r in pairs(Recs) do
             local hum, _, head = liveParts(r)
-            if hum and hum.Health > 0 and not isTeammate(plr) and (cfg.bots or not r.isBot) then
+            if hum and hum.Health > 0 and not isTeammate(plr) and (cfg.bots or not r.isBot)
+                and not (not r.isBot and WL.Protects(plr)) then
                 local rel = myPos - head.Position
                 local look = head.CFrame.LookVector
                 local along = rel:Dot(look)
@@ -2644,21 +2792,75 @@ do
         return TP.ToPlayer(best)
     end
 
+    -- saved points: up to 8 per game, kept in a file
+    local POINTS_FILE, MAX_POINTS = "devilx_points.json", 8
+    local PLACE = tostring(game.PlaceId)
+    local listeners = {}
+    TP.points = {}
+    local function changed()
+        for i = 1, #listeners do pcall(listeners[i]) end
+    end
+    function TP.OnPoints(fn) listeners[#listeners + 1] = fn end
+    do
+        local data = readJson(POINTS_FILE)
+        local list = data and data[PLACE]
+        if type(list) == "table" then
+            for _, q in ipairs(list) do
+                if type(q) == "table" and tonumber(q.x) and tonumber(q.y) and tonumber(q.z) then
+                    TP.points[#TP.points + 1] = { x = q.x, y = q.y, z = q.z, lx = q.lx or 0, lz = q.lz or -1 }
+                end
+            end
+        end
+    end
+    local function savePoints()
+        local data = readJson(POINTS_FILE) or {}
+        data[PLACE] = TP.points
+        writeJson(POINTS_FILE, data)
+    end
+
     function TP.Save()
         local c, _, root = myParts()
         if not c then return false end
-        TP.saved = root.CFrame
-        local p = root.Position
-        notify("Teleport", string.format("Point saved: %.0f, %.0f, %.0f", p.X, p.Y, p.Z), "good")
+        if #TP.points >= MAX_POINTS then
+            notify("Teleport", "The list is full (" .. MAX_POINTS .. "), delete a point first", "bad")
+            return false
+        end
+        local at, look = root.Position, root.CFrame.LookVector
+        TP.points[#TP.points + 1] = { x = at.X, y = at.Y, z = at.Z, lx = look.X, lz = look.Z }
+        savePoints()
+        notify("Teleport", string.format("Point %d saved: %.0f, %.0f, %.0f", #TP.points, at.X, at.Y, at.Z), "good")
+        changed()
         return true
     end
 
-    function TP.ToSaved()
-        if not TP.saved then
+    function TP.GoPoint(i)
+        local q = TP.points[i]
+        if not q then
             notify("Teleport", "Save a point first", "bad")
             return false
         end
-        return moveTo(TP.saved, "Back at the saved point")
+        local at = Vector3.new(q.x, q.y, q.z)
+        local look = Vector3.new(q.lx, 0, q.lz)
+        local cf = look.Magnitude > 0.1 and CFrame.lookAt(at, at + look) or CFrame.new(at)
+        return moveTo(cf, "Moved to point " .. i)
+    end
+
+    -- the newest point
+    function TP.ToSaved()
+        return TP.GoPoint(#TP.points)
+    end
+
+    function TP.DeletePoint(i)
+        if not TP.points[i] then return end
+        table.remove(TP.points, i)
+        savePoints()
+        changed()
+    end
+
+    function TP.ClearPoints()
+        table.clear(TP.points)
+        savePoints()
+        changed()
     end
 
     function TP.Disarm()
@@ -2683,6 +2885,7 @@ do
         end
         TP.armed = true
         touches = {}
+        banner.Text = Flags.tp_keep and "Tap mode on. Press here to stop" or "Tap a point. Press here to cancel"
         banner.Visible = true
         setMenu(false)
     end
@@ -2701,7 +2904,7 @@ do
             notify("Teleport", "Nothing solid there, try another spot", "bad")
             return
         end
-        TP.Disarm()
+        if not Flags.tp_keep then TP.Disarm() end
         local lift = math.max(hum.HipHeight + root.Size.Y / 2, 3)
         local pos = hit.Position + hit.Normal * 2 + Vector3.new(0, lift, 0)
         moveTo(CFrame.new(pos) * root.CFrame.Rotation, "Moved to the point")
@@ -2725,6 +2928,63 @@ do
             teleportToScreen(i.Position.X, i.Position.Y)
         end
     end))
+
+    -- on-screen buttons: tap mode, save, nearest player and one button per saved point
+    local panel, grid
+    local function quick(text, order, fn, accent)
+        local btn = make("TextButton", {
+            BackgroundColor3 = accent and T.accent or T.row, BorderSizePixel = 0, Text = text, Font = FONT_B,
+            TextSize = 12, TextColor3 = accent and WHITE or T.text, AutoButtonColor = true, LayoutOrder = order,
+        }, grid)
+        round(btn, 8)
+        btn.Activated:Connect(fn)
+    end
+    local function rebuildPanel()
+        if not grid then return end
+        for _, c in ipairs(grid:GetChildren()) do
+            if c:IsA("TextButton") then c:Destroy() end
+        end
+        quick("TAP", 1, TP.Arm, true)
+        quick("+P", 2, TP.Save)
+        quick("NEAR", 3, TP.Nearest)
+        for i = 1, #TP.points do
+            quick("P" .. i, 3 + i, function() TP.GoPoint(i) end)
+        end
+    end
+    local function buildPanel()
+        panel = make("Frame", {
+            Name = "TpPanel", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -108, 0.5, 0),
+            Size = UDim2.fromOffset(104, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = T.ink, BackgroundTransparency = 0.15, BorderSizePixel = 0, Visible = false,
+        }, GUI)
+        round(panel, 10); outline(panel, T.line, 1, 0.2); pad(panel, 6, 4, 6, 6)
+        make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
+        local head = make("TextLabel", {
+            Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = "TP  (drag)", Font = FONT_B,
+            TextSize = 10, TextColor3 = T.dim, LayoutOrder = 1, Active = true,
+        }, panel)
+        grid = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 2,
+        }, panel)
+        make("UIGridLayout", {
+            CellSize = UDim2.fromOffset(44, 32), CellPadding = UDim2.fromOffset(4, 4), SortOrder = Enum.SortOrder.LayoutOrder,
+        }, grid)
+        local o, p0
+        makeDraggable(head, function(at)
+            local d = Vector2.new(at.X, at.Y) - o
+            panel.Position = UDim2.new(p0.X.Scale, p0.X.Offset + d.X, p0.Y.Scale, p0.Y.Offset + d.Y)
+        end, nil, function(at)
+            o = Vector2.new(at.X, at.Y)
+            p0 = panel.Position
+        end)
+        rebuildPanel()
+    end
+    TP.OnPoints(rebuildPanel)
+    onAccent(rebuildPanel)
+    function TP.ShowPanel(v)
+        if v and not panel then buildPanel() end
+        if panel then panel.Visible = v and true or false end
+    end
 end
 
 -- 17. world visuals + hud -------------------------------------------------------------------------
@@ -2966,78 +3226,144 @@ do
     end
 end
 
--- 18. config --------------------------------------------------------------------------------------------
-local CONFIG = {}
-function CONFIG.Save()
-    if not CAP.files then
-        notify("Config", "This executor has no file API", "bad")
-        return
-    end
-    local dump = {}
-    for k in pairs(Defaults) do
-        local v = Flags[k]
-        local t = type(v)
-        if t == "number" or t == "boolean" or t == "string" then dump[k] = v end
-    end
-    local ok, json = pcall(HttpService.JSONEncode, HttpService, dump)
-    if not ok then
-        notify("Config", "Could not encode settings", "bad")
-        return
-    end
-    local wrote = pcall(writefile, CONFIG_FILE, json)
-    notify("Config", wrote and ("Saved to " .. CONFIG_FILE) or "Write failed", wrote and "good" or "bad")
-end
+-- 18. config profiles -----------------------------------------------------------------------------------
+-- all profiles live in one JSON file, so no folder support is needed
+local CONFIG = { selected = nil, onChange = nil }
+do
+    local FILE = "devilx_profiles.json"
+    local PLACE = tostring(game.PlaceId)
+    local cache
 
-function CONFIG.Load()
-    if not CAP.files then
-        notify("Config", "This executor has no file API", "bad")
-        return
+    local function store()
+        if cache then return cache end
+        local data = readJson(FILE) or {}
+        if type(data.profiles) ~= "table" then data.profiles = {} end
+        if type(data.auto) ~= "table" then data.auto = {} end
+        -- carry over the single config written by earlier builds
+        if next(data.profiles) == nil then
+            local old = readJson(CONFIG_FILE) or readJson(LEGACY_CONFIG)
+            if old then data.profiles["default"] = old end
+        end
+        cache = data
+        return data
     end
-    local file = isfile(CONFIG_FILE) and CONFIG_FILE or (isfile(LEGACY_CONFIG) and LEGACY_CONFIG or nil)
-    if not file then
-        notify("Config", "No saved config yet - tap Save first", "bad")
-        return
+    local function changed()
+        if CONFIG.onChange then CONFIG.onChange() end
     end
-    local ok, raw = pcall(readfile, file)
-    local ok2, data = false, nil
-    if ok and raw then ok2, data = pcall(HttpService.JSONDecode, HttpService, raw) end
-    if not ok2 or type(data) ~= "table" then
-        notify("Config", "Config file is unreadable", "bad")
-        return
+    local function persist()
+        local ok = writeJson(FILE, store())
+        changed()
+        return ok
+    end
+    local function snapshot()
+        local dump = {}
+        for k in pairs(Defaults) do
+            local v = Flags[k]
+            local t = type(v)
+            if t == "number" or t == "boolean" or t == "string" then dump[k] = v end
+        end
+        return dump
     end
     -- pass 1 sets every value silently, pass 2 runs callbacks once everything is in place
-    local applied = {}
-    for k, v in pairs(data) do
-        local def = Defaults[k]
-        if def ~= nil and type(v) == type(def) then
-            setControl(k, v, true)
-            applied[#applied + 1] = k
+    local function apply(data)
+        local applied = {}
+        for k, v in pairs(data) do
+            local def = Defaults[k]
+            if def ~= nil and type(v) == type(def) then
+                setControl(k, v, true)
+                applied[#applied + 1] = k
+            end
         end
+        for _, k in ipairs(applied) do
+            local c = Controls[k]
+            if c and c.cb then pcall(c.cb, Flags[k]) end
+        end
+        return #applied
     end
-    for _, k in ipairs(applied) do
-        local c = Controls[k]
-        if c and c.cb then pcall(c.cb, Flags[k]) end
+    local function picked()
+        local name = CONFIG.selected
+        if name and store().profiles[name] then return name end
+        notify("Config", "Pick a profile in the list first", "bad")
+        return nil
     end
-    notify("Config", "Loaded " .. #applied .. " settings", "good")
-end
 
-function CONFIG.Reset()
-    local keys = {}
-    for k in pairs(Defaults) do keys[#keys + 1] = k end
-    for _, k in ipairs(keys) do setControl(k, Defaults[k], true) end
-    for _, k in ipairs(keys) do
-        local c = Controls[k]
-        if c and c.cb then pcall(c.cb, Flags[k]) end
+    function CONFIG.Names()
+        local list = {}
+        for name in pairs(store().profiles) do list[#list + 1] = name end
+        table.sort(list, function(x, y) return x:lower() < y:lower() end)
+        return list
     end
-    notify("Config", "Every setting is back to its default", "good")
-end
-
-function CONFIG.Delete()
-    if CAP.files and type(delfile) == "function" and isfile(CONFIG_FILE) then
-        pcall(delfile, CONFIG_FILE)
-        notify("Config", "Saved config deleted", "good")
-    else
-        notify("Config", "Nothing to delete", "off")
+    function CONFIG.Tag(name)
+        local auto, tags = store().auto, {}
+        if auto[PLACE] == name then tags[#tags + 1] = "auto in this game" end
+        if auto.all == name then tags[#tags + 1] = "auto everywhere" end
+        return table.concat(tags, ", ")
+    end
+    function CONFIG.Save(name)
+        if not CAP.files then
+            notify("Config", "This executor has no file API", "bad")
+            return
+        end
+        name = tostring(name or ""):match("^%s*(.-)%s*$"):sub(1, 24)
+        if name == "" then name = CONFIG.selected or "default" end
+        store().profiles[name] = snapshot()
+        CONFIG.selected = name
+        local ok = persist()
+        notify("Config", ok and ("Saved \"" .. name .. "\"") or "Write failed", ok and "good" or "bad")
+    end
+    function CONFIG.Load(name)
+        name = name or picked()
+        local data = name and store().profiles[name]
+        if type(data) ~= "table" then return false end
+        local n = apply(data)
+        CONFIG.selected = name
+        changed()
+        notify("Config", "Loaded \"" .. name .. "\" (" .. n .. " settings)", "good")
+        return true
+    end
+    function CONFIG.Delete()
+        local name = picked()
+        if not name then return end
+        local data = store()
+        data.profiles[name] = nil
+        for key, v in pairs(data.auto) do
+            if v == name then data.auto[key] = nil end
+        end
+        CONFIG.selected = nil
+        persist()
+        notify("Config", "Deleted \"" .. name .. "\"", "good")
+    end
+    -- scope is "game" or "all"; tapping again switches it off
+    function CONFIG.ToggleAuto(scope)
+        local name = picked()
+        if not name then return end
+        local auto = store().auto
+        local key = scope == "game" and PLACE or "all"
+        local where = scope == "game" and "in this game" or "everywhere"
+        if auto[key] == name then
+            auto[key] = nil
+            notify("Config", "Auto-load is off " .. where, "off")
+        else
+            auto[key] = name
+            notify("Config", "\"" .. name .. "\" will load on start " .. where, "good")
+        end
+        persist()
+    end
+    -- the profile for this game wins over the global one
+    function CONFIG.Autoload()
+        local auto = store().auto
+        local name = auto[PLACE] or auto.all
+        if name and store().profiles[name] then CONFIG.Load(name) end
+    end
+    function CONFIG.Reset()
+        local keys = {}
+        for k in pairs(Defaults) do keys[#keys + 1] = k end
+        for _, k in ipairs(keys) do setControl(k, Defaults[k], true) end
+        for _, k in ipairs(keys) do
+            local c = Controls[k]
+            if c and c.cb then pcall(c.cb, Flags[k]) end
+        end
+        notify("Config", "Every setting is back to its default", "good")
     end
 end
 
@@ -3170,6 +3496,37 @@ Slider(pAim, "Spin speed", "def_spin_speed", 90, 3600, 720, 30, " °/s")
 Toggle(pAim, "Only while aimed at", "def_spin_alert", false)
 Label(pAim, "Spin turns your own character around its axis; others see it spin. In first person or shift-lock the camera turns with it. It pauses while you fly and gives AutoRotate back when switched off. It does not guarantee that shots miss.")
 
+Section(pAim, "Whitelist")
+Toggle(pAim, "Use whitelist", "wl_on", true)
+Toggle(pAim, "Hide whitelisted from ESP", "wl_hide", false)
+ColorPicker(pAim, "Whitelist colour", "col_wl", "#5CE1A0")
+do
+    local status = Label(pAim, "")
+    local fill = RowList(pAim)
+    local function draw()
+        local items, here = {}, 0
+        local all = Players:GetPlayers()
+        table.sort(all, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
+        for _, plr in ipairs(all) do
+            if plr ~= LP then
+                local on = WL.Has(plr)
+                if on then here = here + 1 end
+                items[#items + 1] = { (on and "[WL]  " or "") .. plr.DisplayName .. "  (@" .. plr.Name .. ")", on, function()
+                    WL.Toggle(plr)
+                end }
+            end
+        end
+        fill(items)
+        status.Text = "Tap a player to add or remove. Listed: " .. WL.Count() .. " (" .. here .. " in this server). Aim, triggerbot and the warning ignore them."
+    end
+    WL.onChange = draw
+    onAccent(draw)
+    Button(pAim, "Refresh player list", draw)
+    ConfirmButton(pAim, "Clear whitelist", WL.Clear)
+    Root:Add(Players.PlayerAdded:Connect(function() task.defer(draw) end))
+    Root:Add(Players.PlayerRemoving:Connect(function() task.defer(draw) end))
+end
+
 -- ESP
 Section(pEsp, "Players")
 Toggle(pEsp, "Enable visuals", "esp_on", false, cbEsp)
@@ -3196,6 +3553,11 @@ Slider(pEsp, "Line thickness", "esp_thick", 1, 4, 1, 1)
 Slider(pEsp, "Opacity", "esp_alpha", 20, 100, 90, 5, "%")
 Slider(pEsp, "Fill opacity", "esp_fill_alpha", 5, 60, 18, 1, "%")
 Slider(pEsp, "Skeleton range", "esp_skel_dist", 50, 500, 200, 10)
+
+Section(pEsp, "Draw limit")
+Toggle(pEsp, "Limit players drawn", "esp_limit_on", false)
+Slider(pEsp, "Nearest players", "esp_limit", 1, 60, 15, 1)
+Label(pEsp, "Switched off: everyone within max distance is drawn.")
 
 Section(pEsp, "Projection offset")
 Label(pEsp, "On some phones the 3D to 2D projection is shifted by the device insets. If boxes sit off the players, nudge them here.")
@@ -3247,6 +3609,8 @@ Toggle(pBots, "Snaplines", "bot_tracer", false)
 Toggle(pBots, "Skeleton", "bot_skel", false)
 Toggle(pBots, "Chams", "bot_chams", false)
 Slider(pBots, "Max distance", "bot_maxdist", 100, 3000, 800, 50)
+Toggle(pBots, "Limit bots drawn", "bot_limit_on", false)
+Slider(pBots, "Nearest bots", "bot_limit", 1, 100, 20, 1)
 ColorPicker(pBots, "Bot colour", "col_bot", "#FFA94D")
 Label(pBots, "Bots use the box style, thickness and opacity from the ESP tab.")
 
@@ -3307,7 +3671,39 @@ do
     Section(pTp, "Point")
     Button(pTp, "Tap a point to teleport", TP.Arm)
     Button(pTp, "Save my current point", TP.Save)
-    Button(pTp, "Teleport to saved point", TP.ToSaved)
+    Button(pTp, "Teleport to newest point", TP.ToSaved)
+    Toggle(pTp, "Keep tap mode on after teleport", "tp_keep", false)
+    Toggle(pTp, "On-screen teleport buttons", "tp_buttons", false, function(v) TP.ShowPanel(v) end)
+    Section(pTp, "Saved points (this game)")
+    local ptHolder = make("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+        LayoutOrder = nextOrder(pTp),
+    }, pTp)
+    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, ptHolder)
+    local function drawPoints()
+        for _, c in ipairs(ptHolder:GetChildren()) do
+            if c:IsA("Frame") then c:Destroy() end
+        end
+        for i, q in ipairs(TP.points) do
+            local line = make("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, LayoutOrder = i }, ptHolder)
+            local go = make("TextButton", {
+                Size = UDim2.new(1, -40, 1, 0), BackgroundColor3 = T.row, BorderSizePixel = 0, Font = FONT, TextSize = 12,
+                TextColor3 = T.text, AutoButtonColor = true, Text = string.format("P%d    %.0f, %.0f, %.0f", i, q.x, q.y, q.z),
+            }, line)
+            round(go, 8)
+            local del = make("TextButton", {
+                AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.fromOffset(34, 30),
+                BackgroundColor3 = T.row, BorderSizePixel = 0, Font = FONT_B, TextSize = 13, TextColor3 = T.bad,
+                Text = "X", AutoButtonColor = true,
+            }, line)
+            round(del, 8)
+            go.Activated:Connect(function() TP.GoPoint(i) end)
+            del.Activated:Connect(function() TP.DeletePoint(i) end)
+        end
+    end
+    TP.OnPoints(drawPoints)
+    drawPoints()
+    ConfirmButton(pTp, "Clear all points", TP.ClearPoints)
 
     Section(pTp, "Players")
     Button(pTp, "Teleport to nearest player", TP.Nearest)
@@ -3398,10 +3794,38 @@ ColorPicker(pSet, "FOV ring", "col_fov", "#FFFFFF")
 ColorPicker(pSet, "Crosshair", "col_cross", "#FFFFFF")
 
 Section(pSet, "Config")
-Button(pSet, "Save settings", CONFIG.Save)
-Button(pSet, "Load settings", CONFIG.Load)
-Button(pSet, "Reset to defaults", CONFIG.Reset)
-Button(pSet, "Delete saved file", CONFIG.Delete, true)
+do
+    local row = newRow(pSet, 36)
+    rowLabel(row, "Profile name", 190)
+    local nameBox = make("TextBox", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(170, 24),
+        BackgroundColor3 = T.ink, BorderSizePixel = 0, Text = "", PlaceholderText = "for example: pvp",
+        PlaceholderColor3 = T.dim, Font = FONT, TextSize = 12, TextColor3 = T.text, ClearTextOnFocus = false,
+    }, row)
+    round(nameBox, 6); outline(nameBox, T.line, 1, 0.3)
+    Button(pSet, "Save current settings", function() CONFIG.Save(nameBox.Text) end)
+    local fill = RowList(pSet)
+    local function draw()
+        local items = {}
+        for _, name in ipairs(CONFIG.Names()) do
+            local tag = CONFIG.Tag(name)
+            items[#items + 1] = { name .. (tag ~= "" and ("   [" .. tag .. "]") or ""), name == CONFIG.selected, function()
+                CONFIG.selected = name
+                nameBox.Text = name
+                draw()
+            end }
+        end
+        fill(items)
+    end
+    CONFIG.onChange = draw
+    onAccent(draw)
+    Button(pSet, "Load selected", function() CONFIG.Load() end)
+    Button(pSet, "Auto-load selected in this game", function() CONFIG.ToggleAuto("game") end)
+    Button(pSet, "Auto-load selected everywhere", function() CONFIG.ToggleAuto("all") end)
+    ConfirmButton(pSet, "Delete selected", CONFIG.Delete)
+    Button(pSet, "Reset to defaults", CONFIG.Reset)
+    Label(pSet, "Save with an existing name overwrites it. An empty name overwrites the selected profile.")
+end
 
 Section(pSet, "This executor")
 Chip(pSet, "Drawing API", CAP.drawing)
@@ -3420,6 +3844,7 @@ WORLD.Start()
 env.DEVILX = { Version = VERSION, Flags = Flags, Unload = Unload }
 env.DEVILX_Unload = Unload
 setMenu(true)
+pcall(CONFIG.Autoload)
 notify("DevilX v" .. VERSION, "Tap the D bubble or press RightShift to show or hide the menu", "info", 3)
 if not CAP.drawing then
     task.delay(0.4, function()
