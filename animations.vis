@@ -1,7 +1,7 @@
-print("[DevilX] v6.5 starting...")
+print("[DevilX] v6.6 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v6.5  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v6.6  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "6.5"
+local VERSION     = "6.6"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -1036,6 +1036,15 @@ end
 -- 12. player records (shared by ESP and aim) ----------------------------------------------
 local ESP  = { on = false }
 local BOT  = { on = false, count = 0 }
+local PICK = { names = {}, single = {}, rev = 0 }
+function PICK.Active()
+    return Flags.pick_show == true and (next(PICK.names) ~= nil or next(PICK.single) ~= nil)
+end
+function PICK.Matches(inst)
+    if Flags.pick_show ~= true then return false end
+    if PICK.single[inst] then return true end
+    return PICK.names[inst.Name] == true and (inst:IsA("Model") or inst:IsA("BasePart") or inst:IsA("Tool"))
+end
 local Recs = {}
 
 local function killDrawing(o)
@@ -1069,12 +1078,16 @@ local function liveParts(r)
     local c = r.char
     if not c or not c.Parent then return nil end
     local hum, root, head = r.hum, r.root, r.head
-    if not (hum and root and head and hum.Parent == c and root.Parent == c and head.Parent == c) then
+    if not (hum and root and hum.Parent == c and root.Parent == c) or (head and head.Parent ~= c) then
         refreshRec(r)
         hum, root, head = r.hum, r.root, r.head
-        if not (hum and root and head) then return nil end
+        if not (hum and root) then return nil end
     end
-    return hum, root, head
+    if not head then
+        head = c:FindFirstChild("Head")
+        r.head = head
+    end
+    return hum, root, head or root
 end
 
 local function trackPlayer(plr)
@@ -1325,14 +1338,42 @@ do
         return r.tool
     end
 
+    local function lastSeen(plr, r, cfg, cam, camPos)
+        for i = 1, #GROUPS do
+            if GROUPS[i] ~= "name" then hide(r, GROUPS[i]) end
+        end
+        hide(r, "arrow")
+        local g = grp(r, "name", bName)
+        if not g then return end
+        local v = cam:WorldToViewportPoint(r.lastPos)
+        if v.Z <= 0 then return show(g, false) end
+        r.shown = true
+        g.tag = nil
+        local t = g.o[1]
+        t.Text = plr.Name .. "  last seen " .. math.floor((camPos - r.lastPos).Magnitude) .. "m"
+        t.Color = cfg.colBox
+        t.Position = Vector2.new(math.floor(v.X + cfg.offX), math.floor(v.Y + cfg.offY))
+        show(g, true)
+    end
+
     local function espPlayer(plr, r, cfg, cam, vp, camPos, now)
         if not cfg.on or r.culled then return hideAll(r) end
         local wl = not r.isBot and WL.Protects(plr)
         if wl and Flags.wl_hide then return hideAll(r) end
         local hum, root, head = liveParts(r)
-        if not hum or hum.Health <= 0 then return hideAll(r) end
+        if not hum then
+            if Flags.esp_lastseen and r.lastPos and now - r.lastSeen < 15 then
+                return lastSeen(plr, r, cfg, cam, camPos)
+            end
+            return hideAll(r)
+        end
+        if hum.Health <= 0 then
+            r.lastPos = nil
+            return hideAll(r)
+        end
         if cfg.team and isTeammate(plr) then return hideAll(r) end
         local rp = root.Position
+        r.lastPos, r.lastSeen = rp, now
         local dist = (camPos - rp).Magnitude
         if dist > cfg.maxDist then return hideAll(r) end
         if cfg.visible then
@@ -1378,15 +1419,15 @@ do
 
         -- screen box from head top and feet: two projections instead of a full bounding box
         local feet = rp.Y - (root.Size.Y * 0.5 + (r.r6 and 2 or hum.HipHeight))
-        local tV = cam:WorldToViewportPoint(Vector3.new(rp.X, head.Position.Y + head.Size.Y * 0.5 + 0.15, rp.Z))
+        local tV = cam:WorldToViewportPoint(Vector3.new(rp.X, head ~= root and (head.Position.Y + head.Size.Y * 0.5 + 0.15) or (rp.Y + 2.6), rp.Z))
         local bV = cam:WorldToViewportPoint(Vector3.new(rp.X, feet - 0.1, rp.Z))
         local onScreen = false
         if tV.Z > 0 and bV.Z > 0 then
-            local h = math.abs(bV.Y - tV.Y)
-            if h > 2 then
-                local w = h * 0.5
+            do
+                local h = math.max(math.abs(bV.Y - tV.Y), 10)
+                local w = math.max(h * 0.5, 6)
                 local cx = (tV.X + bV.X) * 0.5 + ox
-                local y = math.min(tV.Y, bV.Y) + oy
+                local y = (tV.Y + bV.Y) * 0.5 - h * 0.5 + oy
                 G.x = math.floor(cx - w * 0.5 + 0.5)
                 G.y = math.floor(y + 0.5)
                 G.w = math.floor(w + 0.5)
@@ -1636,6 +1677,11 @@ do
     end
     local function consider(inst, list)
         if tracked[inst] or count >= MAXN then return end
+        if PICK.Matches(inst) then
+            tracked[inst] = { picked = true }
+            count = count + 1
+            return
+        end
         if not (inst:IsA("Tool") or inst:IsA("Model")) then return end
         local nm = inst.Name:lower()
         for i = 1, #list do
@@ -1648,7 +1694,12 @@ do
             end
         end
     end
-    local function itemPos(inst)
+    local function itemPos(inst, picked)
+        if inst:IsA("BasePart") then return inst.Position, inst.Size.Y end
+        if picked and inst:IsA("Model") then
+            local cf, size = inst:GetBoundingBox()
+            return cf.Position, size.Y
+        end
         if inst:IsA("Tool") then
             local hd = inst:FindFirstChild("Handle")
             return hd and hd.Position
@@ -1683,18 +1734,22 @@ do
             end
         end)
     end
-    function Items.Step(cfg, cam, camPos, now)
-        if not Items.active or startedFilter ~= cfg.itemFilter then Items.Start(cfg.itemFilter) end
+    function Items.Step(cfg, cam, camPos, now, filter)
+        local want = filter .. "|" .. PICK.rev
+        if not Items.active or startedFilter ~= want then
+            Items.Start(filter)
+            startedFilter = want
+        end
         if now - lastItems < 0.05 then return end
         lastItems = now
         local vp = cam.ViewportSize
         for inst, it in pairs(tracked) do
             local drawn = false
             if inst.Parent then
-                local pos = itemPos(inst)
+                local pos, tall = itemPos(inst, it.picked)
                 if pos then
                     local d = (camPos - pos).Magnitude
-                    if d <= cfg.itemDist then
+                    if d <= (it.picked and cfg.maxDist or cfg.itemDist) then
                         local v = cam:WorldToViewportPoint(pos)
                         if v.Z > 0 and v.X >= 0 and v.X <= vp.X and v.Y >= 0 and v.Y <= vp.Y then
                             if it.g == nil then
@@ -1705,10 +1760,16 @@ do
                             local g = it.g
                             if g then
                                 local sq, tx = g.o[1], g.o[2]
-                                sq.Position = Vector2.new(math.floor(v.X + cfg.offX) - 6, math.floor(v.Y + cfg.offY) - 6)
+                                local half = 6
+                                if it.picked then
+                                    local top = cam:WorldToViewportPoint(pos + Vector3.new(0, tall * 0.5, 0))
+                                    half = math.floor(math.clamp(math.abs(v.Y - top.Y), 6, 200))
+                                end
+                                sq.Size = Vector2.new(half * 2, half * 2)
+                                sq.Position = Vector2.new(math.floor(v.X + cfg.offX) - half, math.floor(v.Y + cfg.offY) - half)
                                 sq.Color = cfg.colItems
                                 tx.Color = cfg.colItems
-                                tx.Position = Vector2.new(math.floor(v.X + cfg.offX), math.floor(v.Y + cfg.offY) - 24)
+                                tx.Position = Vector2.new(math.floor(v.X + cfg.offX), math.floor(v.Y + cfg.offY) - half - 18)
                                 tx.Text = inst.Name .. "  " .. math.floor(d) .. "m"
                                 show(g, true)
                                 drawn = true
@@ -1794,8 +1855,9 @@ do
             local ok, err = pcall(chamsStep, cfg, bcfg, camPos)
             if not ok then report(err) end
         end
-        if cfg.on and cfg.items and CAP.drawing then
-            local ok, err = pcall(Items.Step, cfg, cam, camPos, now)
+        local filter = (cfg.on and cfg.items) and cfg.itemFilter or ""
+        if CAP.drawing and (filter ~= "" or PICK.Active()) then
+            local ok, err = pcall(Items.Step, cfg, cam, camPos, now, filter)
             if not ok then report(err) end
         elseif Items.active then
             Items.Stop()
@@ -1828,7 +1890,7 @@ do
     function ESP.Forget(plr) killCham(plr) end
     -- runs while players or bots are shown
     function ESP.Refresh()
-        if Flags.esp_on or Flags.bot_esp then ESP.Start() else ESP.Stop() end
+        if Flags.esp_on or Flags.bot_esp or PICK.Active() then ESP.Start() else ESP.Stop() end
     end
 end
 
@@ -2987,6 +3049,168 @@ do
     end
 end
 
+-- 16c. picker: point the crosshair at a model and add it to the drawn list ----------------------------
+do
+    local FILE, PLACE = "devilx_tracked.json", tostring(game.PlaceId)
+    local ui, info, lockBtn, mark, loop, cand, part, locked
+    do
+        local data = readJson(FILE)
+        for _, n in ipairs(data and data[PLACE] or {}) do PICK.names[tostring(n)] = true end
+    end
+    function PICK.List()
+        local list = {}
+        for n in pairs(PICK.names) do list[#list + 1] = n end
+        table.sort(list)
+        return list
+    end
+    local function changed()
+        PICK.rev = PICK.rev + 1
+        local data = readJson(FILE) or {}
+        data[PLACE] = PICK.List()
+        writeJson(FILE, data)
+        ESP.Refresh()
+        if PICK.onChange then PICK.onChange() end
+    end
+    function PICK.Remove(name)
+        PICK.names[name] = nil
+        changed()
+    end
+    function PICK.Clear()
+        table.clear(PICK.names)
+        table.clear(PICK.single)
+        changed()
+    end
+
+    local function lookingAt()
+        local cam = Workspace.CurrentCamera
+        if not cam then return nil end
+        local ray = cam:ViewportPointToRay(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local skip = { LP.Character }
+        for _ = 1, 6 do
+            params.FilterDescendantsInstances = skip
+            local res = Workspace:Raycast(ray.Origin, ray.Direction * 3000, params)
+            if not res or res.Instance:IsA("Terrain") then return nil end
+            local hit = res.Instance
+            local model = hit:FindFirstAncestorOfClass("Model")
+            if hit.Transparency < 1 or (model and model:FindFirstChildOfClass("Humanoid")) then
+                return model or hit, hit
+            end
+            skip[#skip + 1] = hit
+        end
+        return nil
+    end
+    local function idOf()
+        local ok, id = pcall(function() return part.MeshId end)
+        return (ok and id ~= "" and id) or "no MeshId"
+    end
+    local function refresh()
+        if not cand or not cand.Parent then
+            cand, locked = nil, false
+            info.Text = "Point the crosshair at an object"
+            if mark then mark.Adornee = nil end
+            return
+        end
+        info.Text = cand.Name .. "  (" .. cand.ClassName .. ")   " .. idOf() .. "\n" .. cand:GetFullName()
+        if mark then mark.Adornee = cand end
+    end
+    local function add(one)
+        if not cand then return notify("Picker", "Nothing under the crosshair", "bad") end
+        if Players:GetPlayerFromCharacter(cand) then
+            return notify("Picker", "That is a player, the ESP tab already covers players", "off")
+        end
+        if one then PICK.single[cand] = true else PICK.names[cand.Name] = true end
+        setControl("pick_show", true, true)
+        changed()
+        notify("Picker", one and ("Drawing this " .. cand.Name) or ("Drawing every " .. cand.Name), "good")
+    end
+
+    function PICK.Close()
+        if loop then loop:Disconnect(); loop = nil end
+        if mark then pcall(function() mark:Destroy() end); mark = nil end
+        if ui then ui.Visible = false end
+        cand, locked = nil, false
+    end
+
+    local function build()
+        ui = make("Frame", { Name = "Picker", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false }, GUI)
+        local ring = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(26, 26),
+            BackgroundTransparency = 1,
+        }, ui)
+        round(ring, 13); outline(ring, WHITE, 2, 0)
+        local dot = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(4, 4),
+            BackgroundColor3 = WHITE, BorderSizePixel = 0,
+        }, ring)
+        round(dot, 2)
+        local box = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -16), Size = UDim2.fromOffset(396, 90),
+            BackgroundColor3 = T.ink, BackgroundTransparency = 0.1, BorderSizePixel = 0,
+        }, ui)
+        round(box, 10); outline(box, T.line, 1, 0.2)
+        info = label(box, "", 12, T.text, FONT)
+        info.Position = UDim2.fromOffset(10, 6); info.Size = UDim2.new(1, -20, 0, 40); info.TextWrapped = true
+        local function button(i, text, fn)
+            local btn = make("TextButton", {
+                Position = UDim2.fromOffset(8 + (i - 1) * 64, 52), Size = UDim2.fromOffset(60, 30), BackgroundColor3 = T.row,
+                BorderSizePixel = 0, Text = text, Font = FONT_B, TextSize = 12, TextColor3 = T.text, AutoButtonColor = true,
+            }, box)
+            round(btn, 8)
+            btn.Activated:Connect(fn)
+            return btn
+        end
+        lockBtn = button(1, "Lock", function()
+            locked = cand ~= nil and not locked
+            lockBtn.Text = locked and "Unlock" or "Lock"
+        end)
+        button(2, "Bigger", function()
+            local up = cand and cand.Parent
+            if up and up:IsA("Model") then
+                cand, locked = up, true
+                lockBtn.Text = "Unlock"
+                refresh()
+            end
+        end)
+        button(3, "+ All", function() add(false) end)
+        button(4, "+ This", function() add(true) end)
+        button(5, "Copy", function()
+            if cand and type(setclipboard) == "function" then
+                setclipboard(cand:GetFullName() .. " | " .. idOf())
+                notify("Picker", "Path copied", "good")
+            else
+                notify("Picker", "Nothing to copy or no clipboard access", "off")
+            end
+        end)
+        button(6, "Close", PICK.Close)
+    end
+
+    function PICK.Open()
+        if not ui then build() end
+        PICK.Close()
+        setMenu(false)
+        ui.Visible = true
+        lockBtn.Text = "Lock"
+        local ok, h = pcall(Instance.new, "Highlight")
+        if ok and h then
+            mark = h
+            mark.FillTransparency = 0.7
+            pcall(function() mark.Parent = protectedParent() end)
+        end
+        local nextAt = 0
+        loop = RunService.RenderStepped:Connect(function()
+            if os.clock() < nextAt then return end
+            nextAt = os.clock() + 0.15
+            if not locked then
+                cand, part = lookingAt()
+                lockBtn.Text = "Lock"
+            end
+            refresh()
+        end)
+    end
+end
+
 -- 17. world visuals + hud -------------------------------------------------------------------------
 local MODULES = {
     { "aim_on", "Aim assist" }, { "aim_trigger", "Triggerbot" }, { "esp_on", "Visuals" },
@@ -3370,6 +3594,7 @@ end
 -- 19. unload ---------------------------------------------------------------------------------------------
 local function Unload()
     pcall(AIM.Stop)
+    pcall(PICK.Close)
     pcall(DEF.Stop)
     pcall(BOT.Stop)
     pcall(ESP.Destroy)
@@ -3554,6 +3779,25 @@ Slider(pEsp, "Opacity", "esp_alpha", 20, 100, 90, 5, "%")
 Slider(pEsp, "Fill opacity", "esp_fill_alpha", 5, 60, 18, 1, "%")
 Slider(pEsp, "Skeleton range", "esp_skel_dist", 50, 500, 200, 10)
 
+Section(pEsp, "Picked objects")
+Button(pEsp, "Pick with crosshair", PICK.Open)
+Toggle(pEsp, "Draw picked objects", "pick_show", true, function() ESP.Refresh() end)
+do
+    local fill = RowList(pEsp)
+    local function draw()
+        local items = {}
+        for _, name in ipairs(PICK.List()) do
+            items[#items + 1] = { name .. "   (tap to remove)", false, function() PICK.Remove(name) end }
+        end
+        fill(items)
+    end
+    PICK.onChange = draw
+    draw()
+    ConfirmButton(pEsp, "Clear picked", PICK.Clear)
+end
+Toggle(pEsp, "Keep last seen position", "esp_lastseen", true)
+Label(pEsp, "When the game unloads a player, their last position stays marked for 15 seconds.")
+
 Section(pEsp, "Draw limit")
 Toggle(pEsp, "Limit players drawn", "esp_limit_on", false)
 Slider(pEsp, "Nearest players", "esp_limit", 1, 60, 15, 1)
@@ -3598,6 +3842,8 @@ BOT.onChange = function(n)
         botStatus.Text = "Bots found: " .. n .. " (" .. table.concat(nm, ", ") .. (n > #nm and ", ..." or "") .. ")"
     end
 end
+
+Button(pBots, "Pick a bot or object with crosshair", PICK.Open)
 
 Section(pBots, "Show bots")
 Toggle(pBots, "Show bots (ESP)", "bot_esp", false, cbBotEsp)
@@ -3845,6 +4091,7 @@ env.DEVILX = { Version = VERSION, Flags = Flags, Unload = Unload }
 env.DEVILX_Unload = Unload
 setMenu(true)
 pcall(CONFIG.Autoload)
+ESP.Refresh()
 notify("DevilX v" .. VERSION, "Tap the D bubble or press RightShift to show or hide the menu", "info", 3)
 if not CAP.drawing then
     task.delay(0.4, function()
