@@ -1,7 +1,7 @@
-print("[DevilX] v6.6 starting...")
+print("[DevilX] v6.7 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v6.6  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v6.7  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "6.6"
+local VERSION     = "6.7"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -194,15 +194,15 @@ local FONT_L = pickFont("Michroma", Enum.Font.GothamBlack)
 
 local WHITE = Color3.new(1, 1, 1)
 local T = {
-    ink     = Color3.fromRGB(19, 11, 18),
-    rail    = Color3.fromRGB(28, 15, 25),
-    panel   = Color3.fromRGB(31, 19, 30),
-    row     = Color3.fromRGB(46, 28, 42),
-    rowHi   = Color3.fromRGB(63, 37, 55),
-    line    = Color3.fromRGB(91, 50, 71),
-    text    = Color3.fromRGB(250, 238, 242),
-    dim     = Color3.fromRGB(174, 141, 159),
-    off     = Color3.fromRGB(80, 52, 70),
+    ink     = Color3.fromRGB(15, 15, 17),
+    rail    = Color3.fromRGB(19, 19, 22),
+    panel   = Color3.fromRGB(15, 15, 17),
+    row     = Color3.fromRGB(34, 34, 38),
+    rowHi   = Color3.fromRGB(47, 47, 53),
+    line    = Color3.fromRGB(74, 74, 82),
+    text    = Color3.fromRGB(238, 238, 242),
+    dim     = Color3.fromRGB(146, 146, 156),
+    off     = Color3.fromRGB(50, 50, 56),
     good    = Color3.fromRGB(96, 220, 160),
     bad     = Color3.fromRGB(255, 112, 112),
     accent  = Color3.fromRGB(255, 56, 92),
@@ -302,7 +302,10 @@ local function makeDraggable(obj, onMove, scroller, onBegin, onEnd)
         if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
             endDrag()
             ActiveDrag = { input = i, onMove = onMove, scroller = scroller, onEnd = onEnd }
-            if scroller then scroller.ScrollingEnabled = false end
+            if scroller then
+                ActiveDrag.scroller = obj:FindFirstAncestorOfClass("ScrollingFrame") or scroller
+                ActiveDrag.scroller.ScrollingEnabled = false
+            end
             if onBegin then onBegin(i.Position) end
             onMove(i.Position)
         end
@@ -474,7 +477,7 @@ end
 
 -- rail (tabs) and content ------------------------------------------------------------------
 local Rail = make("Frame", {
-    Position = UDim2.fromOffset(8, 56), Size = UDim2.fromOffset(116, WIN_H - 64),
+    Position = UDim2.fromOffset(8, 90), Size = UDim2.fromOffset(140, WIN_H - 98),
     BackgroundColor3 = T.rail, BorderSizePixel = 0,
 }, Window)
 round(Rail, 12)
@@ -484,7 +487,7 @@ local RailList = make("Frame", {
 make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, RailList)
 
 local Content = make("Frame", {
-    Position = UDim2.fromOffset(130, 56), Size = UDim2.fromOffset(WIN_W - 138, WIN_H - 64),
+    Position = UDim2.fromOffset(156, 56), Size = UDim2.fromOffset(WIN_W - 164, WIN_H - 64),
     BackgroundColor3 = T.panel, BackgroundTransparency = 0.2, BorderSizePixel = 0, ClipsDescendants = true,
 }, Window)
 round(Content, 12); outline(Content, T.line, 1, 0.55)
@@ -522,6 +525,8 @@ local function drawIcon(parent, kind)
         ring(1, 1, 16, 16, 8); rect(8, 2, 2, 14, 1); rect(2, 8, 14, 2, 1)
     elseif kind == "bots" then
         rect(5, 0, 8, 8, 4); rect(2, 10, 14, 8, 3)
+    elseif kind == "friends" then
+        rect(3, 2, 6, 6, 3); rect(1, 10, 10, 6, 3); rect(11, 4, 5, 5, 3); rect(12, 11, 5, 5, 2)
     elseif kind == "tp" then
         ring(5, 1, 8, 8, 4); rect(8, 10, 2, 5, 1); rect(4, 16, 10, 2, 1)
     elseif kind == "move" then
@@ -540,10 +545,10 @@ end
 local Tabs, TabCount, ActiveTab = {}, 0, nil
 local function tabLook(t, on)
     tween(t.btn, 0.15, { BackgroundTransparency = on and 0 or 1 })
-    t.btn.BackgroundColor3 = on and WHITE or T.row
-    t.grad.Enabled = on
-    tintIcon(t.icon, on and WHITE or T.dim)
-    t.text.TextColor3 = on and WHITE or T.dim
+    t.btn.BackgroundColor3 = T.row
+    t.grad.Enabled = false
+    tintIcon(t.icon, on and T.accent or T.dim)
+    t.text.TextColor3 = on and T.text or T.dim
 end
 local function selectTab(name)
     if ActiveTab == name or not Tabs[name] then return end
@@ -669,10 +674,12 @@ local function hoverable(btn, target)
     Root:Add(btn.MouseLeave:Connect(function() tween(target, 0.12, { BackgroundColor3 = T.row }) end))
 end
 
+local SectionTitle = {}
 local function Section(page, text)
     local f = make("Frame", {
         Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = nextOrder(page),
     }, page)
+    SectionTitle[f] = text
     local dot = make("Frame", {
         Position = UDim2.fromOffset(4, 7), Size = UDim2.fromOffset(3, 12),
         BackgroundColor3 = T.accent, BorderSizePixel = 0,
@@ -3643,24 +3650,8 @@ local function cbFly(v)
     notify("Fly", v and "Enabled" or "Disabled", v and "good" or "off", 1.3)
 end
 
-local pMain = addTab("Main", "main")
-local pAim  = addTab("Aim", "aim")
-local pEsp  = addTab("ESP", "esp")
-local pBots = addTab("Bots", "bots")
-local pWorld = addTab("World", "world")
-local pMove = addTab("Move", "move")
-local pTp   = addTab("Teleport", "tp")
-local pSet  = addTab("Settings", "set")
-
--- Main
-Section(pMain, "Modules")
-Toggle(pMain, "Aim assist", "aim_on", false, cbAim)
-Toggle(pMain, "Visuals (ESP)", "esp_on", false, cbEsp)
-Toggle(pMain, "Fly", "move_fly", false, cbFly)
-Toggle(pMain, "Show bots (ESP)", "bot_esp", false, cbBotEsp)
-Toggle(pMain, "Aim at bots", "bot_aim", false, cbBotAim)
-Toggle(pMain, "Spin", "def_spin", false, function() DEF.Refresh() end)
-Label(pMain, "Menu: tap the D bubble (drag it anywhere) or press RightShift. Settings are in the tabs on the left; Settings > Config saves them to " .. CONFIG_FILE .. ".")
+local pAim, pEsp, pBots, pWorld = make("ScrollingFrame"), make("ScrollingFrame"), make("ScrollingFrame"), make("ScrollingFrame")
+local pMove, pTp, pSet = make("ScrollingFrame"), make("ScrollingFrame"), make("ScrollingFrame")
 
 -- Aim
 Section(pAim, "Aim assist")
@@ -4019,7 +4010,7 @@ do
     onAccent(paint)
     Root:Add(Players.PlayerAdded:Connect(function() task.defer(refresh) end))
     Root:Add(Players.PlayerRemoving:Connect(function() task.defer(refresh) end))
-    Root:Add(Tabs["Teleport"].btn.Activated:Connect(refresh))
+    TP.onOpen = refresh
     refresh()
 end
 
@@ -4081,16 +4072,242 @@ Chip(pSet, "File API", CAP.files)
 Chip(pSet, "VirtualInputManager", CAP.vim)
 
 Section(pSet, "Hub")
+Toggle(pSet, "Loading animation", "intro_anim", true)
 Button(pSet, "Unload DevilX", Unload, true)
 
+-- 20b. layout: group each section into a card and place the cards on the tabs ------------------------
+do
+    local LAYOUT = {
+        { "Combat", "aim", {
+            { pAim, "Aim assist" }, { pAim, "Targeting" }, { pAim, "Lock" }, { pAim, "Smoothing" },
+            { pAim, "Prediction" }, { pAim, "Triggerbot" }, { pAim, "Defense" }, { pAim, "Spin", "Spin (anti-aim)" } } },
+        { "Visuals", "esp", {
+            { pEsp, "Players", "Player ESP" }, { pEsp, "Look", "ESP style" }, { pEsp, "Chams" },
+            { pEsp, "Off-screen arrows" }, { pEsp, "Items" }, { pEsp, "Picked objects" }, { pEsp, "Draw limit" },
+            { pEsp, "Projection offset" }, { pWorld, "Crosshair" }, { pWorld, "Camera" }, { pWorld, "Lighting" },
+            { pWorld, "Overlay", "Screen overlay" } } },
+        { "Bots", "bots", {
+            { pBots, "Detection" }, { pBots, "Show bots" }, { pBots, "Aim", "Aim at bots" }, { pBots, "Defense" } } },
+        { "Movement", "move", {
+            { pMove, "Fly" }, { pMove, "Speed" }, { pMove, "Jump" }, { pMove, "Controls", "Joystick" } } },
+        { "Teleport", "tp", {
+            { pTp, "Point" }, { pTp, "Saved points (this game)", "Saved points" }, { pTp, "Players" },
+            { pTp, "Selected player" } } },
+        { "Whitelist", "friends", { { pAim, "Whitelist" } } },
+        { "Settings", "set", {
+            { pSet, "Config", "Profiles" }, { pSet, "Theme" }, { pSet, "Colours" }, { pSet, "This executor" },
+            { pSet, "Hub" } } },
+    }
+
+    local found = {}
+    local function collect(holder)
+        local kids = {}
+        for _, k in ipairs(holder:GetChildren()) do
+            if k:IsA("GuiObject") then kids[#kids + 1] = k end
+        end
+        table.sort(kids, function(x, y) return x.LayoutOrder < y.LayoutOrder end)
+        local map, current = {}, nil
+        for _, k in ipairs(kids) do
+            local title = SectionTitle[k]
+            if title then
+                current = {}
+                map[title] = current
+            elseif current then
+                current[#current + 1] = k
+            end
+        end
+        return map
+    end
+    for _, holder in ipairs({ pAim, pEsp, pBots, pWorld, pMove, pTp, pSet }) do found[holder] = collect(holder) end
+
+    local cards = {}
+    local function card(tab, page, title, rows, order)
+        local frame = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = T.row,
+            BackgroundTransparency = 0.4, BorderSizePixel = 0, LayoutOrder = order,
+        }, page)
+        round(frame, 10); outline(frame, WHITE, 1, 0.86); pad(frame, 4, 2, 4, 6)
+        make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, frame)
+        local head = make("TextButton", {
+            Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "  " .. title, Font = FONT_B, TextSize = 13,
+            TextColor3 = T.text, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false, LayoutOrder = 0,
+        }, frame)
+        local fold = label(head, "-", 16, T.dim, FONT_B, Enum.TextXAlignment.Right)
+        fold.Size = UDim2.new(1, -10, 1, 0)
+        local body = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 1,
+        }, frame)
+        make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+        for i, row in ipairs(rows) do
+            if row:IsA("Frame") then
+                row.BackgroundTransparency = 1
+                local edge = row:FindFirstChildOfClass("UIStroke")
+                if edge then edge.Transparency = 1 end
+            end
+            row.LayoutOrder = i
+            row.Parent = body
+        end
+        Root:Add(head.Activated:Connect(function()
+            body.Visible = not body.Visible
+            fold.Text = body.Visible and "-" or "+"
+        end))
+        cards[#cards + 1] = { tab = tab, title = title, frame = frame, body = body, rows = rows }
+    end
+
+    for _, tab in ipairs(LAYOUT) do
+        local page = addTab(tab[1], tab[2])
+        for order, spec in ipairs(tab[3]) do
+            local rows = found[spec[1]][spec[2]]
+            if rows then
+                found[spec[1]][spec[2]] = nil
+                card(tab[1], page, spec[3] or spec[2], rows, order)
+            end
+        end
+    end
+    -- nothing may get lost: a section missing from the table above lands in Settings
+    for _, map in pairs(found) do
+        for title, rows in pairs(map) do card("Settings", Tabs.Settings.page, title, rows, 99) end
+    end
+    onAccent(function()
+        if Tabs[ActiveTab] then tabLook(Tabs[ActiveTab], true) end
+    end)
+    if TP.onOpen then Root:Add(Tabs.Teleport.btn.Activated:Connect(TP.onOpen)) end
+
+    local search = make("TextBox", {
+        Position = UDim2.fromOffset(8, 56), Size = UDim2.fromOffset(140, 28), BackgroundColor3 = T.row,
+        BackgroundTransparency = 0.3, BorderSizePixel = 0, Text = "", PlaceholderText = "Search",
+        PlaceholderColor3 = T.dim, Font = FONT, TextSize = 12, TextColor3 = T.text, ClearTextOnFocus = false,
+    }, Window)
+    round(search, 8); outline(search, WHITE, 1, 0.86)
+
+    local function rowText(row)
+        if (row:IsA("TextButton") or row:IsA("TextLabel")) and row.Text ~= "" then return row.Text end
+        for _, d in ipairs(row:GetDescendants()) do
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" then return d.Text end
+        end
+        return ""
+    end
+    Root:Add(search:GetPropertyChangedSignal("Text"):Connect(function()
+        local q = search.Text:lower()
+        local hits = {}
+        for _, c in ipairs(cards) do
+            local whole = q == "" or c.title:lower():find(q, 1, true) ~= nil
+            local any = whole
+            for _, row in ipairs(c.rows) do
+                local match = whole or rowText(row):lower():find(q, 1, true) ~= nil
+                row.Visible = match
+                if match then any = true end
+            end
+            c.frame.Visible = any
+            if q ~= "" and any then
+                c.body.Visible = true
+                hits[c.tab] = true
+            end
+        end
+        if q ~= "" and not hits[ActiveTab] then
+            for _, tab in ipairs(LAYOUT) do
+                if hits[tab[1]] then
+                    selectTab(tab[1])
+                    break
+                end
+            end
+        end
+    end))
+end
+
 -- 21. start ------------------------------------------------------------------------------------------------------
+-- loading animation: the window opens a crack, an imp drawn in outlines peeks over it, then it unfolds
+local function intro()
+    if Flags.intro_anim == false then return setMenu(true) end
+    local solid = Window.BackgroundTransparency
+    local parts = {}
+    local ok, err = pcall(function()
+        local function stroke(parent, a, b)
+            local dx, dy = b[1] - a[1], b[2] - a[2]
+            local f = make("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset((a[1] + b[1]) / 2, (a[2] + b[2]) / 2),
+                Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy) + 2, 3), Rotation = math.deg(math.atan2(dy, dx)),
+                BackgroundColor3 = T.accent, BorderSizePixel = 0, ZIndex = 3,
+            }, parent)
+            round(f, 2)
+        end
+        local function path(parent, points)
+            for i = 1, #points - 1 do stroke(parent, points[i], points[i + 1]) end
+        end
+        local function oval(parent, x, y, w, h, color, fill, z)
+            local f = make("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h),
+                BackgroundColor3 = fill or T.ink, BorderSizePixel = 0, ZIndex = z or 1,
+            }, parent)
+            make("UICorner", { CornerRadius = UDim.new(1, 0) }, f)
+            outline(f, color, 2.5, 0)
+            return f
+        end
+
+        Launcher.Visible = false
+        MenuOpen = true
+        animVal.Value = 1
+        Window.BackgroundTransparency = 0
+        Window.Size = UDim2.fromOffset(WIN_W, 0)
+        Window.Visible = true
+        tween(Window, 0.25, { Size = UDim2.fromOffset(WIN_W, 100) })
+        task.wait(0.35)
+
+        local edge = -50 * fit
+        local imp = make("Frame", {
+            Name = "Imp", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0.5, edge + 8),
+            Size = UDim2.fromOffset(120, 90), BackgroundTransparency = 1, ZIndex = 9,
+        }, GUI)
+        parts[#parts + 1] = imp
+        make("UIScale", { Scale = fit }, imp)
+        path(imp, { { 40, 30 }, { 28, 5 }, { 53, 21 } })
+        path(imp, { { 80, 30 }, { 92, 5 }, { 67, 21 } })
+        oval(imp, 60, 49, 62, 58, T.accent, T.ink, 2)
+        path(imp, { { 33, 40 }, { 45, 32 }, { 50, 41 }, { 59, 30 }, { 66, 40 }, { 74, 31 }, { 87, 40 } })
+        local eyes = {}
+        for i, x in ipairs({ 48, 72 }) do
+            eyes[i] = oval(imp, x, 52, 12, 14, WHITE, T.ink, 4)
+            local pupil = oval(eyes[i], 6, 8, 4, 6, T.accent, T.accent, 5)
+            pupil.Position = UDim2.fromScale(0.5, 0.55)
+        end
+        path(imp, { { 51, 66 }, { 56, 70 }, { 64, 70 }, { 69, 65 } })
+        path(imp, { { 61, 70 }, { 64, 74 }, { 66, 69 } })
+
+        tween(imp, 0.45, { Position = UDim2.new(0.5, 0, 0.5, edge - 68 * fit) })
+        task.wait(0.42)
+        for _, side in ipairs({ -34, 34 }) do
+            local paw = oval(GUI, 0, 0, 20, 13, T.accent, T.ink, 11)
+            paw.Position = UDim2.new(0.5, side * fit, 0.5, edge)
+            parts[#parts + 1] = paw
+        end
+        task.wait(0.45)
+        for _, eye in ipairs(eyes) do tween(eye, 0.08, { Size = UDim2.fromOffset(12, 2) }) end
+        task.wait(0.14)
+        for _, eye in ipairs(eyes) do tween(eye, 0.1, { Size = UDim2.fromOffset(12, 14) }) end
+        task.wait(0.6)
+        parts[2]:Destroy()
+        parts[3]:Destroy()
+        tween(imp, 0.3, { Position = UDim2.new(0.5, 0, 0.5, edge + 8) })
+        task.wait(0.32)
+        imp:Destroy()
+        tween(Window, 0.4, { Size = UDim2.fromOffset(WIN_W, WIN_H) })
+    end)
+    for _, part in ipairs(parts) do pcall(function() part:Destroy() end) end
+    Window.BackgroundTransparency = solid
+    Launcher.Visible = true
+    if not ok then
+        warn("[DevilX] intro: " .. tostring(err))
+        Window.Size = UDim2.fromOffset(WIN_W, WIN_H)
+        setMenu(true)
+    end
+end
 Window.ZIndex = 10
 Launcher.ZIndex = 20
 WORLD.Start()
 env.DEVILX = { Version = VERSION, Flags = Flags, Unload = Unload }
 env.DEVILX_Unload = Unload
-setMenu(true)
 pcall(CONFIG.Autoload)
+task.spawn(intro)
 ESP.Refresh()
 notify("DevilX v" .. VERSION, "Tap the D bubble or press RightShift to show or hide the menu", "info", 3)
 if not CAP.drawing then
