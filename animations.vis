@@ -1,7 +1,7 @@
-print("[DevilX] v6.9 starting...")
+print("[DevilX] v7.1 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v6.9  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v7.1  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "6.9"
+local VERSION     = "7.1"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -2746,6 +2746,30 @@ do
         return nil
     end
 
+    -- direction from joystick / movement keys, plus the flattened look vector
+    local function flyDir(h, cam)
+        local look, rv = cam.CFrame.LookVector, cam.CFrame.RightVector
+        local flat = Vector3.new(look.X, 0, look.Z)
+        local fr = Vector3.new(rv.X, 0, rv.Z)
+        local dir, facing = Vector3.zero, nil
+        if flat.Magnitude > 0.01 and fr.Magnitude > 0.01 then
+            flat, fr = flat.Unit, fr.Unit
+            local fwdAmt, rgtAmt
+            if JOY.on and (JOY.x ~= 0 or JOY.y ~= 0) then
+                fwdAmt, rgtAmt = -JOY.y, JOY.x
+            else
+                local md = h.MoveDirection
+                fwdAmt, rgtAmt = md:Dot(flat), md:Dot(fr)
+            end
+            dir = (Flags.fly_pitch and look or flat) * fwdAmt + fr * rgtAmt
+            facing = flat
+        end
+        if holdUp or UIS:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.yAxis end
+        if holdDown or UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.yAxis end
+        if dir.Magnitude > 1 then dir = dir.Unit end
+        return dir, facing
+    end
+
     -- returns false when it could not start
     function MOVE.SetFly(on)
         if flyMaid then flyMaid:Clean(); flyMaid = nil end
@@ -2758,6 +2782,29 @@ do
             return false
         end
         flyMaid = Maid.new()
+        if Flags.fly_mode ~= "body" then
+            holder.Visible = true
+            local useCFrame = Flags.fly_mode == "cf"
+            local hold
+            local signal = useCFrame and RunService.Heartbeat or RunService.Stepped
+            flyMaid:Add(signal:Connect(function(a, b)
+                local dt = math.min(useCFrame and a or b, 0.05)
+                local h, r = humRoot()
+                local cam = Workspace.CurrentCamera
+                if not h or not cam or MOVE.gliding then hold = nil; return end
+                local velocity = flyDir(h, cam) * MOVE.Speed("fly", Flags.fly_speed)
+                if useCFrame then
+                    -- a far jump means the game moved us: accept it so the guard can see it
+                    if not hold or (r.Position - hold).Magnitude > 8 then hold = r.Position end
+                    hold = hold + velocity * dt
+                    r.CFrame = r.CFrame + (hold - r.Position)
+                    r.AssemblyLinearVelocity = Vector3.zero
+                else
+                    r.AssemblyLinearVelocity = velocity + Vector3.yAxis * (Workspace.Gravity * dt)
+                end
+            end))
+            return true
+        end
         local bv = flyMaid:Add(make("BodyVelocity", { MaxForce = Vector3.new(1e5, 1e5, 1e5), Velocity = Vector3.zero }, root))
         local bg = flyMaid:Add(make("BodyGyro", { MaxTorque = Vector3.new(1e5, 1e5, 1e5), P = 3000, D = 100, CFrame = root.CFrame }, root))
         flyMaid:Add(function()
@@ -2772,25 +2819,8 @@ do
             if bv.Parent ~= r then bv.Parent = r; bg.Parent = r end
             h.PlatformStand = true
 
-            local look, rv = cam.CFrame.LookVector, cam.CFrame.RightVector
-            local flat = Vector3.new(look.X, 0, look.Z)
-            local fr = Vector3.new(rv.X, 0, rv.Z)
-            local dir = Vector3.zero
-            if flat.Magnitude > 0.01 and fr.Magnitude > 0.01 then
-                flat, fr = flat.Unit, fr.Unit
-                local fwdAmt, rgtAmt
-                if JOY.on and (JOY.x ~= 0 or JOY.y ~= 0) then
-                    fwdAmt, rgtAmt = -JOY.y, JOY.x
-                else
-                    local md = h.MoveDirection
-                    fwdAmt, rgtAmt = md:Dot(flat), md:Dot(fr)
-                end
-                dir = (Flags.fly_pitch and look or flat) * fwdAmt + fr * rgtAmt
-                bg.CFrame = CFrame.lookAt(r.Position, r.Position + flat)
-            end
-            if holdUp or UIS:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.yAxis end
-            if holdDown or UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.yAxis end
-            if dir.Magnitude > 1 then dir = dir.Unit end
+            local dir, flat = flyDir(h, cam)
+            if flat then bg.CFrame = CFrame.lookAt(r.Position, r.Position + flat) end
             bv.Velocity = dir * MOVE.Speed("fly", Flags.fly_speed)
         end))
         return true
@@ -2811,7 +2841,7 @@ do
         if not h then return end
         local st = origs[h]
         if not st then st = {}; origs[h] = st end
-        if Flags.move_speed_on then
+        if Flags.move_speed_on and Flags.speed_mode ~= "cf" then
             if st.ws == nil then st.ws = h.WalkSpeed end
             local ws = MOVE.Speed("walk", Flags.move_speed)
             if h.WalkSpeed ~= ws then h.WalkSpeed = ws end
@@ -2858,6 +2888,11 @@ do
             prevPos, prevDelta = nil, nil
             return
         end
+        if Flags.move_speed_on and Flags.speed_mode == "cf" and not Flags.move_fly then
+            local hum = humRoot()
+            local extra = math.max(0, MOVE.Speed("walk", Flags.move_speed) - hum.WalkSpeed)
+            root.CFrame = root.CFrame + hum.MoveDirection * (extra * math.min(dt, 0.05))
+        end
         local pos = root.Position
         local delta = prevPos and (pos - prevPos)
         prevPos = pos
@@ -2874,6 +2909,22 @@ do
             return
         end
         prevDelta = delta
+    end))
+
+    -- scales the game's own flight mover; it rewrites the velocity on Heartbeat, so scale before physics
+    local boosted
+    Root:Add(RunService.Stepped:Connect(function()
+        if not Flags.boost_on or Flags.move_fly or MOVE.gliding then return end
+        local hum, root = humRoot()
+        if not hum or hum.MoveDirection.Magnitude < 0.05 then return end
+        for _, o in ipairs(root:GetChildren()) do
+            if o:IsA("LinearVelocity") and o.Attachment0 and o.Attachment0.Name == "FlyAttachment" then
+                if o.VectorVelocity ~= boosted then
+                    o.VectorVelocity = o.VectorVelocity * (Flags.boost_pct / 100)
+                    boosted = o.VectorVelocity
+                end
+            end
+        end
     end))
 
     function MOVE.StopAll()
@@ -4109,6 +4160,9 @@ Section(pMove, "Fly")
 Toggle(pMove, "Fly", "move_fly", false, cbFly)
 Slider(pMove, "Fly speed", "fly_speed", 10, 900, 60, 5, nil, function() MOVE.ResetGuard("fly") end)
 Toggle(pMove, "Fly where the camera looks", "fly_pitch", false)
+Segmented(pMove, "Fly mode", "fly_mode", { { "Classic", "body" }, { "Velocity", "vel" }, { "CFrame", "cf" } }, "body", function()
+    if Flags.move_fly then MOVE.SetFly(true) end
+end)
 Label(pMove, "The up and down buttons appear on the right while flying.")
 
 Section(pMove, "Jump")
@@ -4117,7 +4171,12 @@ Toggle(pMove, "Override jump power", "move_jump_on", false, function() MOVE.Refr
 Slider(pMove, "Jump power", "move_jumppower", 50, 900, 100, 5, nil, function() MOVE.Refresh() end)
 
 Section(pMove, "Speed")
+Toggle(pMove, "Boost the game's own flight", "boost_on", false)
+Slider(pMove, "Flight boost", "boost_pct", 100, 500, 130, 10, " %")
 Toggle(pMove, "Override walk speed", "move_speed_on", false, function() MOVE.Refresh() end)
+Segmented(pMove, "Speed mode", "speed_mode", { { "Walk", "walk" }, { "CFrame", "cf" } }, "walk", function()
+    MOVE.ResetGuard("walk"); MOVE.Refresh()
+end)
 Slider(pMove, "Walk speed", "move_speed", 16, 900, 32, 2, nil, function() MOVE.ResetGuard("walk"); MOVE.Refresh() end)
 
 Section(pMove, "Controls")
