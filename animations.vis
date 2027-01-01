@@ -1,7 +1,7 @@
-print("[DevilX] v7.6 starting...")
+print("[DevilX] v7.8 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v7.6  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v7.8  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "7.6"
+local VERSION     = "7.8"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -2078,11 +2078,14 @@ do
         changed()
     end
     function BOT.Refresh()
-        if Flags.bot_scan or Flags.bot_esp or Flags.bot_aim or Flags.bot_warn then BOT.Start() else BOT.Stop() end
+        if Flags.bot_scan or Flags.bot_esp or Flags.bot_aim or Flags.bot_warn or (Flags.react_on and Flags.react_bots) then BOT.Start() else BOT.Stop() end
     end
     function BOT.Rescan()
         if BOT.on then BOT.Stop() end
         BOT.Refresh()
+    end
+    function BOT.Each(fn)
+        for m in pairs(known) do fn(m) end
     end
     function BOT.DropModel(m) drop(m) end
     function BOT.Names(n)
@@ -4375,6 +4378,9 @@ do
             if ok and path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
         end
 
+        -- a reaction pauses route/follow; heading is where the walker currently wants to go
+        local busy, heading, headingAt, following = false, nil, 0, nil
+
         -- walks to goalFn() until within stopAt; follow keeps tracking after arrival
         local function walk(id, goalFn, stopAt, follow, text)
             local list, index, made, goalAt = nil, 1, 0, nil
@@ -4384,6 +4390,13 @@ do
                 if not c then return false end
                 local goal, ignore = goalFn()
                 if not goal then return false end
+                heading, headingAt = goal, os.clock()
+                if busy then
+                    list, goalAt, checkPos, stuck = nil, nil, nil, 0
+                    checkAt = os.clock() + 1.2
+                    task.wait(0.1)
+                    continue
+                end
                 local rp = params(ignore)
                 local gap = goal - root.Position
                 if Vector3.new(gap.X, 0, gap.Z).Magnitude <= stopAt and math.abs(gap.Y) <= 8 then
@@ -4432,6 +4445,7 @@ do
 
         function TP.StopNav()
             token = token + 1
+            following = nil
             clearDraw()
             local _, hum, root = parts()
             if hum then hum:MoveTo(root.Position) end
@@ -4473,6 +4487,7 @@ do
 
         local function follow(wanted)
             TP.StopNav()
+            following = nil
             local id, target = token, wanted
             if not target then
                 local _, _, root = parts()
@@ -4488,6 +4503,7 @@ do
                 notify("Follow", "No player to follow", "bad")
                 return
             end
+            following = target
             task.spawn(function()
                 walk(id, function()
                     local other = target.Parent and TP.PartsOf(target)
@@ -4519,6 +4535,116 @@ do
             local p = TP.selected and Players:GetPlayerByUserId(TP.selected)
             if p then follow(p) else notify("Follow", "Pick a player in the list first", "bad") end
         end
+
+        -- reactions: flee / come near / go around, separately for bots and players
+        local engaged, side, thinking = nil, 1, false
+        local path, pathIndex, pathAt = nil, 2, 0
+        local nextAt, lastPos, lastCheck = 0, nil, 0
+
+        local function flatDist(a, b)
+            return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+        end
+        local function nearestThreat(from)
+            local best, bestD
+            local function consider(model, root, act, limit)
+                local d = flatDist(root.Position, from)
+                if model == engaged then limit = limit * 1.2 end
+                if d <= limit and math.abs(root.Position.Y - from.Y) <= 30 and (not bestD or d < bestD) then
+                    best, bestD = { model = model, pos = root.Position, act = act, limit = limit, d = d }, d
+                end
+            end
+            if Flags.react_bots then
+                BOT.Each(function(m)
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    local root = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                        or m:FindFirstChildWhichIsA("BasePart", true)
+                    if root and not (hum and hum.Health <= 0) then
+                        consider(m, root, Flags.react_bot_act, Flags.react_bot_dist)
+                    end
+                end)
+            end
+            if Flags.react_players then
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if p ~= LP and p ~= following and not (Flags.tp_team and isTeammate(p)) then
+                        local root = TP.PartsOf(p)
+                        if root then consider(p.Character, root, Flags.react_plr_act, Flags.react_plr_dist) end
+                    end
+                end
+            end
+            return best
+        end
+
+        local function release(hum, root)
+            if not engaged then return end
+            engaged, busy, path = nil, false, nil
+            clearDraw()
+            if hum then hum:MoveTo(root.Position) end
+        end
+
+        local function react()
+            local c, hum, root = parts()
+            if not c or not Flags.react_on or Flags.move_fly then return release(hum, root) end
+            local t = nearestThreat(root.Position)
+            if not t then return release(hum, root) end
+            local away = Vector3.new(root.Position.X - t.pos.X, 0, root.Position.Z - t.pos.Z)
+            away = away.Magnitude > 0.1 and away.Unit or Vector3.xAxis
+            local walking = heading and os.clock() - headingAt < 0.5
+            -- going around only matters while the threat is between us and the destination
+            if t.act == "around" and walking and (heading - root.Position):Dot(-away) <= 0 then
+                return release(hum, root)
+            end
+            if engaged ~= t.model then path, lastPos = nil, nil end
+            engaged, busy = t.model, true
+            local rp = params(t.model)
+            local now = os.clock()
+            local aim
+            if t.act == "near" then
+                if t.d <= Flags.nav_stop then
+                    hum:MoveTo(root.Position)
+                    return
+                end
+                if now - pathAt > 1 or not path then
+                    pathAt, pathIndex = now, 2
+                    path = compute(c, root.Position, t.pos) or {}
+                    if not Flags.react_on then return end
+                end
+                local w = path[pathIndex]
+                while w and flatDist(w.Position, root.Position) <= 3 do
+                    pathIndex = pathIndex + 1
+                    w = path[pathIndex]
+                end
+                aim = w and w.Position or steer(root, t.pos, rp)
+                if w and w.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            elseif t.act == "around" then
+                local tangent = Vector3.yAxis:Cross(away)
+                if walking and not lastPos then
+                    side = tangent:Dot(heading - root.Position) >= 0 and 1 or -1
+                end
+                local dir = tangent * side + away * math.clamp((t.limit - t.d) / t.limit * 2, -0.5, 1.5)
+                aim = steer(root, root.Position + dir.Unit * 8, rp)
+            else
+                aim = steer(root, root.Position + away * 12, rp)
+            end
+            hum:MoveTo(aim)
+            if shouldJump(hum, root, aim, rp) then hum.Jump = true end
+            if now - lastCheck >= 1.2 or not lastPos then
+                if lastPos and (root.Position - lastPos).Magnitude < 1.5 then
+                    hum.Jump, side = true, -side
+                end
+                lastPos, lastCheck = root.Position, now
+            end
+        end
+
+        Root:Add(game:GetService("RunService").Heartbeat:Connect(function()
+            if thinking or os.clock() < nextAt or (not Flags.react_on and not engaged) then return end
+            thinking, nextAt = true, os.clock() + 0.1
+            local ok, err = pcall(react)
+            thinking = false
+            if not ok then
+                nextAt = os.clock() + 5
+                warn("[DevilX] reaction: " .. tostring(err))
+            end
+        end))
 
         -- on-screen buttons, same look as the teleport panel
         local panel
@@ -4555,6 +4681,10 @@ do
             quick("-P", 4, removeLast)
             quick("NEAR", 5, function() follow(nil) end)
             quick("SEL", 6, followSelected)
+            quick("AUTO", 7, function()
+                setControl("react_on", not Flags.react_on)
+                notify("Reactions", Flags.react_on and "On" or "Off", "good", 1.5)
+            end)
             local o, p0
             makeDraggable(title, function(at)
                 local d = Vector2.new(at.X, at.Y) - o
@@ -4586,6 +4716,15 @@ do
         Button(pMove, "Follow nearest player", function() follow(nil) end)
         Button(pMove, "Follow selected player", followSelected)
         Button(pMove, "Stop walking", TP.StopNav, true)
+        local acts = { { "Flee", "flee" }, { "Near", "near" }, { "Around", "around" } }
+        Section(pMove, "Reactions")
+        Toggle(pMove, "React to nearby", "react_on", false, BOT.Refresh)
+        Toggle(pMove, "React to bots", "react_bots", true, BOT.Refresh)
+        Segmented(pMove, "Bot nearby", "react_bot_act", acts, "flee")
+        Slider(pMove, "Bot distance", "react_bot_dist", 5, 100, 20, 1, " st")
+        Toggle(pMove, "React to players", "react_players", true)
+        Segmented(pMove, "Player nearby", "react_plr_act", acts, "flee")
+        Slider(pMove, "Player distance", "react_plr_dist", 5, 100, 20, 1, " st")
     end)()
 
     Section(pTp, "Players")
@@ -4735,7 +4874,7 @@ do
         { "Movement", "move", {
             { pMove, "Fly" }, { pMove, "Speed" }, { pMove, "Jump" }, { pMove, "Controls", "Joystick" },
             { pAim, "Spin", "Spin (anti-aim)" }, { pAim, "Defense" }, { pBots, "Defense", "Bot warning" },
-            { pMove, "Walking route" }, { pMove, "Walk to a target" } } },
+            { pMove, "Walking route" }, { pMove, "Walk to a target" }, { pMove, "Reactions" } } },
         { "Teleport", "tp", {
             { pTp, "Point" }, { pTp, "Saved points (this game)", "Saved points" }, { pTp, "Players" },
             { pTp, "Selected player" } } },
