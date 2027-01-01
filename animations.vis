@@ -1,7 +1,7 @@
-print("[DevilX] v8.0 starting...")
+print("[DevilX] v9.2 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v8.0  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v9.2  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "8.0"
+local VERSION     = "9.2"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -2080,7 +2080,7 @@ do
         changed()
     end
     function BOT.Refresh()
-        if Flags.bot_scan or Flags.bot_esp or Flags.bot_aim or Flags.bot_warn or (Flags.react_on and Flags.react_bots) then BOT.Start() else BOT.Stop() end
+        if Flags.bot_scan or Flags.bot_esp or Flags.bot_aim or Flags.bot_warn or (Flags.react_on and Flags.react_bots) or Flags.auto_on then BOT.Start() else BOT.Stop() end
     end
     function BOT.Rescan()
         if BOT.on then BOT.Stop() end
@@ -4270,20 +4270,24 @@ do
     -- walking routes and target following; own function so it has its own registers
     ;(function()
         local PathService = game:GetService("PathfindingService")
-        local FILE, PLACE, MAX_ROUTE = "devilx_route.json", tostring(game.PlaceId), 50
+        local FILE, PLACE, MAX_ROUTE = "devilx_route.json", tostring(game.PlaceId), 300
         local route, token, folder = {}, 0, nil
+        local waits, spots, preview, stuckFolder = {}, {}, nil, nil
+        local recording, redraw = false, function() end
 
         local saved = readJson(FILE)
         for _, q in ipairs(saved and type(saved[PLACE]) == "table" and saved[PLACE] or {}) do
             if tonumber(q.x) and tonumber(q.y) and tonumber(q.z) then
                 route[#route + 1] = Vector3.new(q.x, q.y, q.z)
+                waits[#route] = tonumber(q.w) or 0
             end
         end
         local function store()
             local data, list = readJson(FILE) or {}, {}
-            for i, v in ipairs(route) do list[i] = { x = v.X, y = v.Y, z = v.Z } end
+            for i, v in ipairs(route) do list[i] = { x = v.X, y = v.Y, z = v.Z, w = waits[i] or 0 } end
             data[PLACE] = list
             writeJson(FILE, data)
+            redraw()
         end
 
         local function parts()
@@ -4325,7 +4329,7 @@ do
             folder.Name = "DevilXPath"
             folder.Parent = Workspace.CurrentCamera
             local last
-            for _, v in ipairs(points) do
+            for _, v in ipairs((Flags.nav_view or "all") == "all" and points or {}) do
                 local g = onGround(v, rp)
                 block(Vector3.new(1.2, 0.1, 1.2), CFrame.new(g), Color3.fromRGB(255, 60, 60), 0.35)
                 if last and (g - last).Magnitude > 0.5 then
@@ -4371,12 +4375,59 @@ do
                 and Workspace:Raycast(feet + Vector3.yAxis * height, d, rp) == nil
         end
 
+        local function markSpot(v)
+            if not stuckFolder then
+                stuckFolder = Instance.new("Folder")
+                stuckFolder.Name = "DevilXStuck"
+                stuckFolder.Parent = Workspace
+            end
+            local part = Instance.new("Part")
+            part.Anchored, part.CanCollide, part.CanQuery, part.CanTouch = true, false, false, false
+            part.Transparency, part.Size, part.Position = 1, Vector3.new(6, 8, 6), v
+            local modifier = Instance.new("PathfindingModifier")
+            modifier.Label = "DevilXStuck"
+            modifier.Parent = part
+            part.Parent = stuckFolder
+        end
+        local function saveSpots()
+            local data, list = readJson("devilx_stuck.json") or {}, {}
+            for i, v in ipairs(spots) do list[i] = { x = v.X, y = v.Y, z = v.Z } end
+            data[PLACE] = list
+            writeJson("devilx_stuck.json", data)
+        end
+        do
+            local data = readJson("devilx_stuck.json")
+            for _, q in ipairs(data and type(data[PLACE]) == "table" and data[PLACE] or {}) do
+                if tonumber(q.x) and tonumber(q.y) and tonumber(q.z) then
+                    spots[#spots + 1] = Vector3.new(q.x, q.y, q.z)
+                    markSpot(spots[#spots])
+                end
+            end
+        end
+        local function remember(v)
+            for _, old in ipairs(spots) do
+                if (old - v).Magnitude < 5 then return end
+            end
+            if #spots >= 60 then return end
+            spots[#spots + 1] = v
+            markSpot(v)
+            saveSpots()
+        end
+
+        -- terraforming: the built path is stale if the next leg is now walled off or has no floor
+        local function broken(root, aim, rp)
+            local gap = aim - root.Position
+            local chest = root.Position + Vector3.yAxis
+            return Workspace:Raycast(chest, Vector3.new(gap.X, 0, gap.Z), rp) ~= nil
+                or Workspace:Raycast(aim + Vector3.yAxis * 3, Vector3.new(0, -14, 0), rp) == nil
+        end
+
         local function compute(c, from, to)
             local size = c:GetExtentsSize()
             local path = PathService:CreatePath({
                 AgentRadius = math.clamp(math.min(size.X, size.Z) / 2, 1, 6),
                 AgentHeight = math.clamp(size.Y, 2, 12),
-                AgentCanJump = true, WaypointSpacing = 5,
+                AgentCanJump = true, WaypointSpacing = 5, Costs = { DevilXStuck = 50 },
             })
             local ok = pcall(path.ComputeAsync, path, from, to)
             if ok and path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
@@ -4428,6 +4479,10 @@ do
                     end
                     local aim = w and w.Position or steer(root, goal, rp)
                     hum:MoveTo(aim)
+                    if w and w.Action ~= Enum.PathWaypointAction.Jump and now - made > 1.5
+                        and broken(root, aim, rp) and not shouldJump(hum, root, aim, rp) then
+                        goalAt = nil
+                    end
                     if (w and w.Action == Enum.PathWaypointAction.Jump) or shouldJump(hum, root, aim, rp) then
                         hum.Jump = true
                     end
@@ -4435,10 +4490,19 @@ do
                         if checkPos and (root.Position - checkPos).Magnitude < 1.5 then
                             stuck = stuck + 1
                             hum.Jump, goalAt = true, nil
+                            if stuck >= 2 then
+                                local d = Vector3.new(aim.X - root.Position.X, 0, aim.Z - root.Position.Z)
+                                if d.Magnitude > 0.5 then
+                                    remember(root.Position + d.Unit * 3)
+                                    local side = Vector3.yAxis:Cross(d.Unit) * (stuck % 2 == 0 and 6 or -6)
+                                    hum:MoveTo(root.Position + side - d.Unit * 2)
+                                    task.wait(0.7)
+                                end
+                            end
                         else
                             stuck = 0
                         end
-                        checkAt, checkPos = now + 1.2, root.Position
+                        checkAt, checkPos = now + Flags.nav_stuck, root.Position
                         if stuck >= 5 then return false end
                     end
                 end
@@ -4449,7 +4513,7 @@ do
 
         function TP.StopNav()
             token = token + 1
-            following = nil
+            following, recording = nil, false
             clearDraw()
             local _, hum, root = parts()
             if hum then hum:MoveTo(root.Position) end
@@ -4474,6 +4538,11 @@ do
                     local point = route[i]
                     if walk(id, function() return point end, 3, false, "Point " .. i) then
                         failed = 0
+                        local left = Flags.nav_wait and waits[i] or 0
+                        while left > 0 and id == token do
+                            local dt = task.wait(0.1)
+                            if not busy then left = left - dt end
+                        end
                     elseif id == token then
                         failed = failed + 1
                         notify("Route", "Could not reach point " .. i, "bad", 2)
@@ -4527,10 +4596,12 @@ do
                 return
             end
             route[#route + 1] = root.Position
+            waits[#route] = 0
             store()
             notify("Route", "Point " .. #route .. " added", "good", 1.5)
         end
         local function removeLast()
+            waits[#route] = nil
             route[#route] = nil
             store()
             notify("Route", #route .. " points left", "good", 1.5)
@@ -4601,7 +4672,7 @@ do
                     local hum = m:FindFirstChildOfClass("Humanoid")
                     local root = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
                         or m:FindFirstChildWhichIsA("BasePart", true)
-                    if root and not (hum and hum.Health <= 0) and not (Flags.react_learn and allegiance(m) == "ally") then
+                    if root and not (hum and hum.Health <= 0) and not TP.IsAlly(m) then
                         consider(m, root, Flags.react_bot_act, Flags.react_bot_dist)
                     end
                 end)
@@ -4689,6 +4760,94 @@ do
             end
         end))
 
+        redraw = function()
+            if preview then preview:Destroy(); preview = nil end
+            if not Flags.nav_show or #route == 0 then return end
+            preview = Instance.new("Folder")
+            preview.Name = "DevilXRoute"
+            preview.Parent = Workspace.CurrentCamera
+            local view = Flags.nav_view or "all"
+            local function mark(i, text, color)
+                local part = Instance.new("Part")
+                part.Anchored, part.CanCollide, part.CanQuery, part.CanTouch = true, false, false, false
+                part.Shape, part.Material, part.Color = Enum.PartType.Ball, Enum.Material.Neon, color
+                part.Size, part.Position, part.Transparency = Vector3.one * 1.4, route[i], 0.25
+                part.Parent = preview
+                local gui = Instance.new("BillboardGui")
+                gui.Size, gui.AlwaysOnTop, gui.StudsOffset = UDim2.fromOffset(90, 18), true, Vector3.new(0, 2, 0)
+                local label = Instance.new("TextLabel")
+                label.Size, label.BackgroundTransparency = UDim2.fromScale(1, 1), 1
+                label.Font, label.TextSize, label.Text = Enum.Font.GothamBold, 13, text
+                label.TextColor3, label.TextStrokeTransparency = Color3.new(1, 1, 1), 0
+                label.Parent = gui
+                gui.Parent = part
+            end
+            local green, red = Color3.fromRGB(70, 255, 110), Color3.fromRGB(255, 60, 60)
+            for i = 1, #route do
+                local pause = (waits[i] or 0) > 0 and string.format(" %.0fs", waits[i]) or ""
+                if i == 1 then
+                    mark(i, "START" .. pause, green)
+                elseif i == #route and view ~= "start" then
+                    mark(i, "END" .. pause, red)
+                elseif view == "all" then
+                    mark(i, i .. pause, Color3.fromRGB(255, 190, 60))
+                end
+                if view == "all" and i > 1 then
+                    local a, b = route[i - 1], route[i]
+                    if (a - b).Magnitude > 0.5 then
+                        local line = Instance.new("Part")
+                        line.Anchored, line.CanCollide, line.CanQuery, line.CanTouch = true, false, false, false
+                        line.Material, line.Color, line.Transparency = Enum.Material.Neon, Color3.fromRGB(255, 190, 60), 0.6
+                        line.Size, line.CFrame = Vector3.new(0.2, 0.2, (a - b).Magnitude), CFrame.lookAt((a + b) / 2, b)
+                        line.Parent = preview
+                    end
+                end
+            end
+        end
+
+        local function record()
+            recording = not recording
+            notify("Recording", recording and "Walk your route yourself" or (#route .. " points saved"), "good", 2)
+            if not recording then store() return end
+            TP.StopNav()
+            recording = true
+            task.spawn(function()
+                table.clear(route)
+                table.clear(waits)
+                local last, still = nil, 0
+                while recording do
+                    local _, _, root = parts()
+                    if root then
+                        local pos = root.Position
+                        local dt = task.wait(0.2)
+                        if not recording then break end
+                        still = (root.Position - pos).Magnitude < 0.4 and still + dt or 0
+                        if still >= 1 then
+                            if not last or (root.Position - last).Magnitude > 3 then
+                                last = root.Position
+                                route[#route + 1], waits[#route + 1] = last, 0
+                            end
+                            waits[#route] = (waits[#route] or 0) + (still - dt < 1 and still or dt)
+                        elseif not last or (root.Position - last).Magnitude >= Flags.nav_gap then
+                            last = root.Position
+                            route[#route + 1], waits[#route + 1] = last, 0
+                        end
+                        if #route >= MAX_ROUTE then recording = false end
+                    else
+                        task.wait(0.5)
+                    end
+                    redraw()
+                end
+                store()
+            end)
+        end
+
+        TP.IsAlly = function(m)
+            local mine = LP.UserId
+            if m:GetAttribute("Owner") == mine or m:GetAttribute("OwnerUserId") == mine then return true end
+            return Flags.react_learn and allegiance(m) == "ally"
+        end
+
         -- on-screen buttons, same look as the teleport panel
         local panel
         local function buildPanel()
@@ -4724,6 +4883,7 @@ do
             quick("-P", 4, removeLast)
             quick("NEAR", 5, function() follow(nil) end)
             quick("SEL", 6, followSelected)
+            quick("REC", 8, record)
             quick("AUTO", 7, function()
                 setControl("react_on", not Flags.react_on)
                 notify("Reactions", Flags.react_on and "On" or "Off", "good", 1.5)
@@ -4750,10 +4910,24 @@ do
         Button(pMove, "Clear route", function()
             TP.StopNav()
             table.clear(route)
+            table.clear(waits)
             store()
         end, true)
         Toggle(pMove, "Loop the route", "nav_loop", true)
         Button(pMove, "Walk the route", startRoute)
+        Button(pMove, "Record route (start / stop)", record)
+        Slider(pMove, "Record spacing", "nav_gap", 4, 40, 12, 1, " st")
+        Toggle(pMove, "Wait at points", "nav_wait", true)
+        Slider(pMove, "Stuck after", "nav_stuck", 1, 6, 2, 1, " s")
+        Button(pMove, "Forget stuck spots", function()
+            table.clear(spots)
+            saveSpots()
+            if stuckFolder then stuckFolder:Destroy(); stuckFolder = nil end
+        end)
+        Toggle(pMove, "Show route", "nav_show", true, function() redraw() end)
+        Segmented(pMove, "Route view", "nav_view", { { "All", "all" }, { "Ends", "ends" }, { "Start", "start" } }, "all",
+            function() redraw() end)
+        redraw()
         Section(pMove, "Walk to a target")
         Slider(pMove, "Stop distance", "nav_stop", 3, 30, 6, 1, " st")
         Button(pMove, "Follow nearest player", function() follow(nil) end)
@@ -4775,6 +4949,279 @@ do
         Toggle(pMove, "React to players", "react_players", true)
         Segmented(pMove, "Player nearby", "react_plr_act", acts, "flee")
         Slider(pMove, "Player distance", "react_plr_dist", 5, 100, 20, 1, " st")
+    end)()
+
+    -- auto press: pick on-screen buttons, press them while a bot or player is close
+    ;(function()
+        local FILE, PLACE = "devilx_auto.json", tostring(game.PlaceId)
+        local PG = LP:WaitForChild("PlayerGui")
+        local saved = readJson(FILE)
+        local chosen = saved and type(saved[PLACE]) == "table" and saved[PLACE] or {}
+        local window, mark, marked, showAll
+
+        local function store()
+            local data = readJson(FILE) or {}
+            data[PLACE] = chosen
+            writeJson(FILE, data)
+        end
+        -- a path is { name, index among same-named siblings } per level
+        local function pathOf(obj)
+            local path = {}
+            while obj and obj ~= PG do
+                local index = 0
+                for _, ch in ipairs(obj.Parent:GetChildren()) do
+                    if ch.Name == obj.Name then index = index + 1 end
+                    if ch == obj then break end
+                end
+                table.insert(path, 1, { obj.Name, index })
+                obj = obj.Parent
+            end
+            return path
+        end
+        local function resolve(path)
+            local obj = PG
+            for _, step in ipairs(path) do
+                local index, found = 0, nil
+                for _, ch in ipairs(obj:GetChildren()) do
+                    if ch.Name == step[1] then
+                        index = index + 1
+                        if index == step[2] then found = ch break end
+                    end
+                end
+                if not found then return nil end
+                obj = found
+            end
+            return obj
+        end
+        local function label(path)
+            local names = {}
+            for _, step in ipairs(path) do names[#names + 1] = step[1] .. "#" .. step[2] end
+            return table.concat(names, "/")
+        end
+        local function visible(obj)
+            if obj.AbsoluteSize.X < 4 or obj.AbsoluteSize.Y < 4 then return false end
+            while obj and obj ~= PG do
+                if obj:IsA("GuiObject") and not obj.Visible then return false end
+                if obj:IsA("ScreenGui") and not obj.Enabled then return false end
+                obj = obj.Parent
+            end
+            return true
+        end
+
+        -- touch only: any mouse event flips the game into PC mode
+        local tapping = false
+        local cal, calView = nil, nil
+
+        local function tap(x, y)
+            local vim = game:GetService("VirtualInputManager")
+            vim:SendTouchEvent(71, 0, x, y)
+            task.wait(0.03)
+            vim:SendTouchEvent(71, 2, x, y)
+        end
+
+        -- two test taps on our own invisible catcher give the sent -> received mapping
+        local function calibrate(view)
+            local screen = Instance.new("ScreenGui")
+            screen.DisplayOrder, screen.ResetOnSpawn = 100000, false
+            local catcher = Instance.new("TextButton")
+            catcher.Size, catcher.Position = UDim2.new(1, 0, 1, 200), UDim2.fromOffset(0, -100)
+            catcher.BackgroundTransparency, catcher.Text, catcher.AutoButtonColor = 1, "", false
+            catcher.Parent = screen
+            screen.Parent = GUI.Parent
+            local got
+            catcher.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.Touch then
+                    got = Vector2.new(input.Position.X, input.Position.Y)
+                end
+            end)
+            local function probe(at)
+                got = nil
+                task.wait(0.1)
+                local ok = pcall(tap, at.X, at.Y)
+                local untilTime = os.clock() + 0.5
+                while ok and not got and os.clock() < untilTime do task.wait() end
+                return got
+            end
+            local s1, s2 = view * 0.4, view * 0.6
+            local r1 = probe(s1)
+            local r2 = r1 and probe(s2)
+            screen:Destroy()
+            if not r2 then return nil end
+            local scale = (r2 - r1) / (s2 - s1)
+            if scale.X < 0.3 or scale.X > 3 or scale.Y < 0.3 or scale.Y > 3 then return nil end
+            return { sent = s1, got = r1, scale = scale }
+        end
+
+        local function press(btn)
+            if tapping then return end
+            tapping = true
+            local view = Workspace.CurrentCamera.ViewportSize
+            if not cal or calView ~= view then
+                cal, calView = calibrate(view), view
+                if cal then
+                    local off = cal.got - cal.sent
+                    notify("Auto press", string.format("Tap calibrated: %.0f, %.0f", off.X, off.Y), "good", 2)
+                end
+            end
+            local ok = false
+            if cal and btn.Parent then
+                local want = btn.AbsolutePosition + btn.AbsoluteSize / 2
+                local at = cal.sent + (want - cal.got) / cal.scale
+                ok = pcall(tap, at.X, at.Y)
+            end
+            if not ok and type(getconnections) == "function" then
+                for _, name in ipairs({ "Activated", "MouseButton1Down", "TouchTap" }) do
+                    local found, list = pcall(function() return getconnections(btn[name]) end)
+                    if found and #list > 0 then
+                        for _, c in ipairs(list) do pcall(function() c:Fire() end) end
+                        ok = true
+                        break
+                    end
+                end
+            end
+            tapping = false
+            if not ok then notify("Auto press", "Could not tap " .. btn.Name, "bad", 2) end
+        end
+
+        local function highlight(obj)
+            marked = obj
+            if not mark then
+                mark = make("Frame", { Name = "ElementMark", BackgroundTransparency = 1, ZIndex = 50, Visible = false }, GUI)
+                make("UIStroke", { Color = Color3.fromRGB(0, 255, 120), Thickness = 3 }, mark)
+            end
+            mark.Visible = obj ~= nil
+        end
+        Root:Add(game:GetService("RunService").RenderStepped:Connect(function()
+            if not mark or not marked or not mark.Visible then return end
+            if not marked.Parent then mark.Visible = false return end
+            local p = marked.AbsolutePosition
+            local off = mark.AbsolutePosition - Vector2.new(mark.Position.X.Offset, mark.Position.Y.Offset)
+            mark.Position = UDim2.fromOffset(p.X - off.X, p.Y - off.Y)
+            mark.Size = UDim2.fromOffset(marked.AbsoluteSize.X, marked.AbsoluteSize.Y)
+        end))
+
+        local function indexOf(text)
+            for i, path in ipairs(chosen) do
+                if label(path) == text then return i end
+            end
+        end
+
+        local function close()
+            if window then window:Destroy(); window = nil end
+            highlight(nil)
+        end
+        local function open()
+            close()
+            window = make("Frame", {
+                Name = "ElementPicker", Position = UDim2.new(0, 8, 0.1, 0), Size = UDim2.new(0, 300, 0.8, 0),
+                BackgroundColor3 = T.ink, BorderSizePixel = 0, ZIndex = 20, Active = true,
+            }, GUI)
+            round(window, 10)
+            local function button(parent, text, pos, size, fn)
+                local b = make("TextButton", {
+                    Position = pos, Size = size, BackgroundColor3 = T.row, BorderSizePixel = 0, Text = text,
+                    Font = FONT_B, TextSize = 11, TextColor3 = T.text, ZIndex = 22,
+                }, parent)
+                round(b, 6)
+                b.Activated:Connect(fn)
+                return b
+            end
+            button(window, "CLOSE", UDim2.fromOffset(6, 6), UDim2.fromOffset(70, 28), close)
+            button(window, showAll and "ALL ELEMENTS" or "BUTTONS ONLY", UDim2.fromOffset(82, 6), UDim2.fromOffset(120, 28),
+                function() showAll = not showAll; open() end)
+            button(window, "REFRESH", UDim2.fromOffset(208, 6), UDim2.fromOffset(86, 28), open)
+            local list = make("ScrollingFrame", {
+                Position = UDim2.fromOffset(6, 40), Size = UDim2.new(1, -12, 1, -46), BackgroundTransparency = 1,
+                BorderSizePixel = 0, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+                ScrollBarThickness = 4, ZIndex = 21,
+            }, window)
+            make("UIListLayout", { Padding = UDim.new(0, 4) }, list)
+            local shown = 0
+            for _, obj in ipairs(PG:GetDescendants()) do
+                if shown >= 150 then break end
+                if obj:IsA("GuiObject") and (showAll or obj:IsA("GuiButton")) and visible(obj)
+                    and not obj:IsDescendantOf(GUI) and obj ~= GUI then
+                    shown = shown + 1
+                    local path = pathOf(obj)
+                    local key = label(path)
+                    local row = make("Frame", {
+                        Size = UDim2.new(1, -6, 0, 42), BackgroundColor3 = T.row, BorderSizePixel = 0, ZIndex = 21,
+                    }, list)
+                    local sprite = obj:IsA("ImageButton") and obj or obj:IsA("ImageLabel") and obj
+                        or obj:FindFirstChildWhichIsA("ImageLabel", true)
+                    if sprite then
+                        make("ImageLabel", {
+                            Position = UDim2.fromOffset(4, 4), Size = UDim2.fromOffset(34, 34), BackgroundTransparency = 1,
+                            Image = sprite.Image, ImageRectOffset = sprite.ImageRectOffset,
+                            ImageRectSize = sprite.ImageRectSize, ImageColor3 = sprite.ImageColor3, ZIndex = 22,
+                        }, row)
+                    end
+                    local caption = obj:IsA("TextButton") and obj.Text or ""
+                    if caption == "" then
+                        local t = obj:FindFirstChildWhichIsA("TextLabel", true)
+                        caption = t and t.Text or ""
+                    end
+                    button(row, obj.Name .. "  " .. caption .. "\n" .. obj.ClassName .. " · " .. key:sub(-34),
+                        UDim2.fromOffset(42, 2), UDim2.new(1, -96, 1, -4), function() highlight(obj) end)
+                    local sel
+                    sel = button(row, indexOf(key) and "ON" or "SEL", UDim2.new(1, -50, 0, 7), UDim2.fromOffset(46, 28), function()
+                        local i = indexOf(key)
+                        if i then table.remove(chosen, i) else chosen[#chosen + 1] = path; highlight(obj) end
+                        sel.Text = i and "SEL" or "ON"
+                        store()
+                    end)
+                end
+            end
+        end
+
+        local function enemyNear()
+            local c = LP.Character
+            local root = c and c:FindFirstChild("HumanoidRootPart")
+            if not root then return false end
+            local limit, want = Flags.auto_dist, Flags.auto_target
+            if want ~= "player" then
+                local found = false
+                BOT.Each(function(m)
+                    local hum = m:FindFirstChildOfClass("Humanoid")
+                    if not found and m.Parent and not (hum and hum.Health <= 0) and not TP.IsAlly(m)
+                        and (m:GetPivot().Position - root.Position).Magnitude <= limit then
+                        found = true
+                    end
+                end)
+                if found then return true end
+            end
+            if want ~= "bot" then
+                for _, p in ipairs(Players:GetPlayers()) do
+                    local other = p ~= LP and not (Flags.tp_team and isTeammate(p)) and TP.PartsOf(p)
+                    if other and (other.Position - root.Position).Magnitude <= limit then return true end
+                end
+            end
+            return false
+        end
+
+        local nextAt = 0
+        Root:Add(game:GetService("RunService").Heartbeat:Connect(function()
+            if not Flags.auto_on or os.clock() < nextAt or #chosen == 0 then return end
+            nextAt = os.clock() + Flags.auto_every / 1000
+            if window or not enemyNear() then return end
+            for _, path in ipairs(chosen) do
+                local obj = resolve(path)
+                if obj and obj:IsA("GuiObject") and visible(obj) then
+                    task.spawn(pcall, press, obj)
+                end
+            end
+        end))
+
+        Section(pMove, "Auto press")
+        Button(pMove, "Pick screen elements", open)
+        Toggle(pMove, "Press when someone is near", "auto_on", false, BOT.Refresh)
+        Segmented(pMove, "Trigger on", "auto_target", { { "Bot", "bot" }, { "Player", "player" }, { "Any", "any" } }, "any")
+        Slider(pMove, "Trigger distance", "auto_dist", 5, 100, 15, 1, " st")
+        Slider(pMove, "Press every", "auto_every", 50, 5000, 500, 50, " ms")
+        Button(pMove, "Clear picked elements", function()
+            table.clear(chosen)
+            store()
+        end, true)
     end)()
 
     Section(pTp, "Players")
@@ -4924,7 +5371,7 @@ do
         { "Movement", "move", {
             { pMove, "Fly" }, { pMove, "Speed" }, { pMove, "Jump" }, { pMove, "Controls", "Joystick" },
             { pAim, "Spin", "Spin (anti-aim)" }, { pAim, "Defense" }, { pBots, "Defense", "Bot warning" },
-            { pMove, "Walking route" }, { pMove, "Walk to a target" }, { pMove, "Reactions" } } },
+            { pMove, "Walking route" }, { pMove, "Walk to a target" }, { pMove, "Reactions" }, { pMove, "Auto press" } } },
         { "Teleport", "tp", {
             { pTp, "Point" }, { pTp, "Saved points (this game)", "Saved points" }, { pTp, "Players" },
             { pTp, "Selected player" } } },
