@@ -1,7 +1,7 @@
-print("[DevilX] v7.8 starting...")
+print("[DevilX] v8.0 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v7.8  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v8.0  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "7.8"
+local VERSION     = "8.0"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -1117,6 +1117,8 @@ end
 function PICK.Matches(inst)
     if Flags.pick_show ~= true then return false end
     if PICK.single[inst] then return true end
+    local colony = inst.Parent and inst.Parent.Name:match("^Colony(%d+)")
+    if colony and PICK.names["colony:" .. colony] and inst:IsA("Model") then return true end
     return PICK.names[inst.Name] == true and (inst:IsA("Model") or inst:IsA("BasePart") or inst:IsA("Tool"))
 end
 local Recs = {}
@@ -3427,10 +3429,12 @@ do
         if Players:GetPlayerFromCharacter(cand) then
             return notify("Picker", "That is a player, the ESP tab already covers players", "off")
         end
-        if one then PICK.single[cand] = true else PICK.names[cand.Name] = true end
+        local colony = cand.Parent and cand.Parent.Name:match("^Colony(%d+)")
+        local key = colony and ("colony:" .. colony) or cand.Name
+        if one then PICK.single[cand] = true else PICK.names[key] = true end
         setControl("pick_show", true, true)
         changed()
-        notify("Picker", one and ("Drawing this " .. cand.Name) or ("Drawing every " .. cand.Name), "good")
+        notify("Picker", one and ("Drawing this " .. cand.Name) or ("Drawing every " .. key), "good")
     end
 
     function PICK.Close()
@@ -4544,6 +4548,45 @@ do
         local function flatDist(a, b)
             return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
         end
+        -- per bot model: first seen 40..100 studs away = enemy for good; always within 40 = ally
+        local ALLY_RADIUS, SEEN_RADIUS = 40, 100
+        local verdict = setmetatable({}, { __mode = "k" })
+        local nearSince = setmetatable({}, { __mode = "k" })
+        local learnAt = 0
+        Root:Add(game:GetService("RunService").Heartbeat:Connect(function()
+            local now = os.clock()
+            if now < learnAt then return end
+            learnAt = now + 0.5
+            local _, _, root = parts()
+            if not root or not BOT.on or not Flags.react_learn then
+                table.clear(nearSince)
+                return
+            end
+            BOT.Each(function(m)
+                if verdict[m] then return end
+                local at = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    or m:FindFirstChildWhichIsA("BasePart", true)
+                if not at then return end
+                local d = flatDist(at.Position, root.Position)
+                if d > SEEN_RADIUS then
+                    nearSince[m] = nil
+                elseif d > ALLY_RADIUS then
+                    verdict[m] = "enemy"
+                else
+                    nearSince[m] = nearSince[m] or now
+                    if now - nearSince[m] >= Flags.react_ally_after then verdict[m] = "ally" end
+                end
+            end)
+        end))
+
+        -- exact answer where the game groups units by colony; otherwise the distance memory
+        local function allegiance(m)
+            local mine = LP:GetAttribute("ColonySlot")
+            local colony = m.Parent and m.Parent.Name:match("^Colony(%d+)")
+            if mine and colony then return tonumber(colony) == mine and "ally" or "enemy" end
+            return verdict[m]
+        end
+
         local function nearestThreat(from)
             local best, bestD
             local function consider(model, root, act, limit)
@@ -4558,7 +4601,7 @@ do
                     local hum = m:FindFirstChildOfClass("Humanoid")
                     local root = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
                         or m:FindFirstChildWhichIsA("BasePart", true)
-                    if root and not (hum and hum.Health <= 0) then
+                    if root and not (hum and hum.Health <= 0) and not (Flags.react_learn and allegiance(m) == "ally") then
                         consider(m, root, Flags.react_bot_act, Flags.react_bot_dist)
                     end
                 end)
@@ -4722,6 +4765,13 @@ do
         Toggle(pMove, "React to bots", "react_bots", true, BOT.Refresh)
         Segmented(pMove, "Bot nearby", "react_bot_act", acts, "flee")
         Slider(pMove, "Bot distance", "react_bot_dist", 5, 100, 20, 1, " st")
+        Toggle(pMove, "Remember allies", "react_learn", true)
+        Slider(pMove, "Ally after", "react_ally_after", 3, 60, 10, 1, " s")
+        Button(pMove, "Forget remembered bots", function()
+            table.clear(verdict)
+            table.clear(nearSince)
+            notify("Reactions", "Bot memory cleared", "good", 1.5)
+        end)
         Toggle(pMove, "React to players", "react_players", true)
         Segmented(pMove, "Player nearby", "react_plr_act", acts, "flee")
         Slider(pMove, "Player distance", "react_plr_dist", 5, 100, 20, 1, " st")
