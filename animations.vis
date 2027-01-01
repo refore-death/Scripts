@@ -1,7 +1,7 @@
-print("[DevilX] v7.1 starting...")
+print("[DevilX] v7.6 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v7.1  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v7.6  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "7.1"
+local VERSION     = "7.6"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -2911,23 +2911,25 @@ do
         prevDelta = delta
     end))
 
-    -- scales the game's own flight mover; it rewrites the velocity on Heartbeat, so scale before physics
-    local boosted
+    -- the game's flight speed is FlySpeed * (WalkSpeed / species WalkSpeed), so boost through WalkSpeed
+    local boostHum, boostBase
+    local function endBoost()
+        if boostHum and boostHum.Parent then boostHum.WalkSpeed = boostBase end
+        boostHum, boostBase = nil, nil
+    end
     Root:Add(RunService.Stepped:Connect(function()
-        if not Flags.boost_on or Flags.move_fly or MOVE.gliding then return end
-        local hum, root = humRoot()
-        if not hum or hum.MoveDirection.Magnitude < 0.05 then return end
-        for _, o in ipairs(root:GetChildren()) do
-            if o:IsA("LinearVelocity") and o.Attachment0 and o.Attachment0.Name == "FlyAttachment" then
-                if o.VectorVelocity ~= boosted then
-                    o.VectorVelocity = o.VectorVelocity * (Flags.boost_pct / 100)
-                    boosted = o.VectorVelocity
-                end
-            end
+        local hum = humRoot()
+        if hum and Flags.boost_on and not Flags.move_fly and not Flags.move_speed_on
+            and LP.Character:GetAttribute("Flying") == true then
+            if boostHum ~= hum then endBoost(); boostHum, boostBase = hum, hum.WalkSpeed end
+            hum.WalkSpeed = boostBase * (Flags.boost_pct / 100)
+        else
+            endBoost()
         end
     end))
 
     function MOVE.StopAll()
+        endBoost()
         MOVE.SetFly(false)
         MOVE.SetInfJump(false)
         Flags.move_speed_on, Flags.move_jump_on = false, false
@@ -3033,10 +3035,39 @@ do
         endGlide()
     end
 
+    -- repeats the teleport until the position holds longer than one server check
+    local function insist(c, hum, root, cf, what, id)
+        MOVE.gliding = true
+        local held, tries = 0, 0
+        while id == token and LP.Character == c and root.Parent and hum.Health > 0 do
+            local off = root.Position - cf.Position
+            if Vector3.new(off.X, 0, off.Z).Magnitude > 8 then
+                if tries >= 15 then
+                    notify("Teleport", "Gave up after 15 tries", "bad", 3)
+                    break
+                end
+                tries, held = tries + 1, 0
+                c:PivotTo(cf)
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end
+            held = held + task.wait(0.2)
+            if id == token and held >= 3.5 then
+                notify("Teleport", what .. " (tries: " .. tries .. ")", "good", 2)
+                break
+            end
+        end
+        if id == token then endGlide() end
+    end
+
     local function moveTo(cf, what)
         local c, hum, root = myParts()
         if not c then return false end
         TP.Cancel()
+        if Flags.tp_insist then
+            task.spawn(insist, c, hum, root, cf, what, token)
+            return true
+        end
         if Flags.tp_step then
             task.spawn(glide, c, hum, root, cf, what, token)
             return true
@@ -3875,6 +3906,7 @@ local function Unload()
     pcall(MOVE.StopAll)
     pcall(TP.Disarm)
     pcall(TP.Cancel)
+    pcall(TP.StopNav)
     pcall(JOY.Show, false)
     pcall(JOY.ShowJump, false)
     pcall(WORLD.Destroy)
@@ -4194,7 +4226,9 @@ do
     Toggle(pTp, "On-screen teleport buttons", "tp_buttons", false, function(v) TP.ShowPanel(v) end)
     Section(pTp, "Anti pull-back")
     Toggle(pTp, "Step teleport", "tp_step", true, function(v) if not v then TP.Cancel() end end)
-    Slider(pTp, "Step speed", "tp_step_speed", 16, 500, 50, 2, " st/s")
+    Toggle(pTp, "Stop on server flag", "flag_guard", true)
+    Toggle(pTp, "Insist until it sticks", "tp_insist", false, function(v) if not v then TP.Cancel() end end)
+    Slider(pTp, "Step speed", "tp_step_speed", 16, 500, 20, 2, " st/s")
     Section(pTp, "Saved points (this game)")
     local ptHolder = make("Frame", {
         Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
@@ -4225,6 +4259,334 @@ do
     TP.OnPoints(drawPoints)
     drawPoints()
     ConfirmButton(pTp, "Clear all points", TP.ClearPoints)
+
+    -- walking routes and target following; own function so it has its own registers
+    ;(function()
+        local PathService = game:GetService("PathfindingService")
+        local FILE, PLACE, MAX_ROUTE = "devilx_route.json", tostring(game.PlaceId), 50
+        local route, token, folder = {}, 0, nil
+
+        local saved = readJson(FILE)
+        for _, q in ipairs(saved and type(saved[PLACE]) == "table" and saved[PLACE] or {}) do
+            if tonumber(q.x) and tonumber(q.y) and tonumber(q.z) then
+                route[#route + 1] = Vector3.new(q.x, q.y, q.z)
+            end
+        end
+        local function store()
+            local data, list = readJson(FILE) or {}, {}
+            for i, v in ipairs(route) do list[i] = { x = v.X, y = v.Y, z = v.Z } end
+            data[PLACE] = list
+            writeJson(FILE, data)
+        end
+
+        local function parts()
+            local c = LP.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            local root = c and c:FindFirstChild("HumanoidRootPart")
+            if hum and root and hum.Health > 0 then return c, hum, root end
+        end
+
+        local function clearDraw()
+            if folder then folder:Destroy(); folder = nil end
+        end
+        local function block(size, cf, color, alpha)
+            local part = Instance.new("Part")
+            part.Anchored, part.CanCollide, part.CanQuery, part.CanTouch = true, false, false, false
+            part.CastShadow, part.Material = false, Enum.Material.Neon
+            part.Size, part.CFrame, part.Color, part.Transparency = size, cf, color, alpha
+            part.Parent = folder
+            return part
+        end
+        local function params(ignore)
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            local list = { LP.Character, folder }
+            if ignore then list[#list + 1] = ignore end
+            rp.FilterDescendantsInstances = list
+            rp.RespectCanCollide = true
+            return rp
+        end
+        local function onGround(v, rp)
+            local hit = Workspace:Raycast(v + Vector3.yAxis * 3, Vector3.new(0, -60, 0), rp)
+            return (hit and hit.Position or v) + Vector3.yAxis * 0.25
+        end
+
+        -- path line, a tile on every waypoint, and a marker on the goal
+        local function draw(points, goal, text, rp)
+            clearDraw()
+            folder = Instance.new("Folder")
+            folder.Name = "DevilXPath"
+            folder.Parent = Workspace.CurrentCamera
+            local last
+            for _, v in ipairs(points) do
+                local g = onGround(v, rp)
+                block(Vector3.new(1.2, 0.1, 1.2), CFrame.new(g), Color3.fromRGB(255, 60, 60), 0.35)
+                if last and (g - last).Magnitude > 0.5 then
+                    block(Vector3.new(0.3, 0.1, (g - last).Magnitude), CFrame.lookAt((g + last) / 2, g),
+                        Color3.fromRGB(255, 255, 255), 0.55)
+                end
+                last = g
+            end
+            local pin = block(Vector3.new(0.5, 7, 0.5), CFrame.new(onGround(goal, rp) + Vector3.yAxis * 3.5),
+                Color3.fromRGB(255, 40, 40), 0.25)
+            local gui = Instance.new("BillboardGui")
+            gui.Size, gui.AlwaysOnTop, gui.StudsOffset = UDim2.fromOffset(140, 22), true, Vector3.new(0, 4.5, 0)
+            local label = Instance.new("TextLabel")
+            label.Size, label.BackgroundTransparency = UDim2.fromScale(1, 1), 1
+            label.Font, label.TextSize = Enum.Font.GothamBold, 14
+            label.TextColor3, label.TextStrokeTransparency, label.Text = Color3.new(1, 1, 1), 0, text
+            label.Parent = gui
+            gui.Parent = pin
+        end
+
+        -- direct steering for when no path exists: turn away from walls
+        local function steer(root, goal, rp)
+            local flat = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
+            if flat.Magnitude < 0.1 then return goal end
+            local dir, reach = flat.Unit, math.min(8, flat.Magnitude)
+            for _, deg in ipairs({ 0, 35, -35, 70, -70, 110, -110 }) do
+                local d = CFrame.Angles(0, math.rad(deg), 0):VectorToWorldSpace(dir)
+                if not Workspace:Raycast(root.Position + Vector3.yAxis * 2, d * reach, rp) then
+                    return root.Position + d * reach
+                end
+            end
+            return goal
+        end
+
+        -- low obstacle ahead with free space above it
+        local function shouldJump(hum, root, toward, rp)
+            local flat = Vector3.new(toward.X - root.Position.X, 0, toward.Z - root.Position.Z)
+            if flat.Magnitude < 0.5 then return false end
+            local d = flat.Unit * (root.Size.Z / 2 + 3)
+            local feet = root.Position - Vector3.yAxis * (hum.HipHeight + root.Size.Y / 2 - 0.5)
+            local height = hum.UseJumpPower and hum.JumpPower ^ 2 / (2 * Workspace.Gravity) or hum.JumpHeight
+            return Workspace:Raycast(feet, d, rp) ~= nil
+                and Workspace:Raycast(feet + Vector3.yAxis * height, d, rp) == nil
+        end
+
+        local function compute(c, from, to)
+            local size = c:GetExtentsSize()
+            local path = PathService:CreatePath({
+                AgentRadius = math.clamp(math.min(size.X, size.Z) / 2, 1, 6),
+                AgentHeight = math.clamp(size.Y, 2, 12),
+                AgentCanJump = true, WaypointSpacing = 5,
+            })
+            local ok = pcall(path.ComputeAsync, path, from, to)
+            if ok and path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
+        end
+
+        -- walks to goalFn() until within stopAt; follow keeps tracking after arrival
+        local function walk(id, goalFn, stopAt, follow, text)
+            local list, index, made, goalAt = nil, 1, 0, nil
+            local checkAt, checkPos, stuck = os.clock() + 1.2, nil, 0
+            while id == token do
+                local c, hum, root = parts()
+                if not c then return false end
+                local goal, ignore = goalFn()
+                if not goal then return false end
+                local rp = params(ignore)
+                local gap = goal - root.Position
+                if Vector3.new(gap.X, 0, gap.Z).Magnitude <= stopAt and math.abs(gap.Y) <= 8 then
+                    hum:MoveTo(root.Position)
+                    if not follow then return true end
+                    list, goalAt, checkPos, stuck = nil, nil, nil, 0
+                    clearDraw()
+                else
+                    local now = os.clock()
+                    if not goalAt or (now - made > 0.8 and (goal - goalAt).Magnitude > 6)
+                        or (list and index > #list and now - made > 0.8) or now - made > 6 then
+                        list, index, made, goalAt = compute(c, root.Position, goal), 2, os.clock(), goal
+                        if id ~= token then return false end
+                        local shown = { root.Position }
+                        for _, w in ipairs(list or {}) do shown[#shown + 1] = w.Position end
+                        if not list then shown[2] = goal end
+                        draw(shown, goal, list and text or text .. " (no path)", params(ignore))
+                    end
+                    local w = list and list[index]
+                    while w do
+                        local o = w.Position - root.Position
+                        if Vector3.new(o.X, 0, o.Z).Magnitude > 3 then break end
+                        index = index + 1
+                        w = list[index]
+                    end
+                    local aim = w and w.Position or steer(root, goal, rp)
+                    hum:MoveTo(aim)
+                    if (w and w.Action == Enum.PathWaypointAction.Jump) or shouldJump(hum, root, aim, rp) then
+                        hum.Jump = true
+                    end
+                    if now >= checkAt then
+                        if checkPos and (root.Position - checkPos).Magnitude < 1.5 then
+                            stuck = stuck + 1
+                            hum.Jump, goalAt = true, nil
+                        else
+                            stuck = 0
+                        end
+                        checkAt, checkPos = now + 1.2, root.Position
+                        if stuck >= 5 then return false end
+                    end
+                end
+                task.wait(0.1)
+            end
+            return false
+        end
+
+        function TP.StopNav()
+            token = token + 1
+            clearDraw()
+            local _, hum, root = parts()
+            if hum then hum:MoveTo(root.Position) end
+        end
+
+        local function startRoute()
+            local _, _, root = parts()
+            if not root or #route == 0 then
+                notify("Route", "Add at least one point first", "bad")
+                return
+            end
+            TP.StopNav()
+            local id, first, best = token, 1, math.huge
+            for i, v in ipairs(route) do
+                local d = (v - root.Position).Magnitude
+                if d < best then first, best = i, d end
+            end
+            task.spawn(function()
+                local i, done, failed = first, 0, 0
+                while id == token and #route > 0 do
+                    i = (i - 1) % #route + 1
+                    local point = route[i]
+                    if walk(id, function() return point end, 3, false, "Point " .. i) then
+                        failed = 0
+                    elseif id == token then
+                        failed = failed + 1
+                        notify("Route", "Could not reach point " .. i, "bad", 2)
+                    end
+                    i, done = i + 1, done + 1
+                    if failed >= 3 or (not Flags.nav_loop and done >= #route) then break end
+                    task.wait(0.1)
+                end
+                if id == token then
+                    clearDraw()
+                    notify("Route", "Route finished", "good", 2)
+                end
+            end)
+        end
+
+        local function follow(wanted)
+            TP.StopNav()
+            local id, target = token, wanted
+            if not target then
+                local _, _, root = parts()
+                local best = math.huge
+                for _, p in ipairs(Players:GetPlayers()) do
+                    local other = p ~= LP and not (Flags.tp_team and isTeammate(p)) and TP.PartsOf(p)
+                    if root and other and (other.Position - root.Position).Magnitude < best then
+                        target, best = p, (other.Position - root.Position).Magnitude
+                    end
+                end
+            end
+            if not target then
+                notify("Follow", "No player to follow", "bad")
+                return
+            end
+            task.spawn(function()
+                walk(id, function()
+                    local other = target.Parent and TP.PartsOf(target)
+                    if other then return other.Position, target.Character end
+                end, Flags.nav_stop, true, target.DisplayName)
+                if id == token then
+                    clearDraw()
+                    notify("Follow", "Stopped: target lost or unreachable", "bad", 2)
+                end
+            end)
+        end
+
+        local function addPoint()
+            local _, _, root = parts()
+            if not root or #route >= MAX_ROUTE then
+                notify("Route", "Cannot add a point now", "bad")
+                return
+            end
+            route[#route + 1] = root.Position
+            store()
+            notify("Route", "Point " .. #route .. " added", "good", 1.5)
+        end
+        local function removeLast()
+            route[#route] = nil
+            store()
+            notify("Route", #route .. " points left", "good", 1.5)
+        end
+        local function followSelected()
+            local p = TP.selected and Players:GetPlayerByUserId(TP.selected)
+            if p then follow(p) else notify("Follow", "Pick a player in the list first", "bad") end
+        end
+
+        -- on-screen buttons, same look as the teleport panel
+        local panel
+        local function buildPanel()
+            panel = make("Frame", {
+                Name = "WalkPanel", AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -220, 0.5, 0),
+                Size = UDim2.fromOffset(104, 0), AutomaticSize = Enum.AutomaticSize.Y,
+                BackgroundColor3 = T.ink, BackgroundTransparency = 0.15, BorderSizePixel = 0, Visible = false,
+            }, GUI)
+            round(panel, 10); outline(panel, T.line, 1, 0.2); pad(panel, 6, 4, 6, 6)
+            make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
+            local title = make("TextLabel", {
+                Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = "WALK  (drag)", Font = FONT_B,
+                TextSize = 10, TextColor3 = T.dim, LayoutOrder = 1, Active = true,
+            }, panel)
+            local grid = make("Frame", {
+                Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 2,
+            }, panel)
+            make("UIGridLayout", {
+                CellSize = UDim2.fromOffset(44, 32), CellPadding = UDim2.fromOffset(4, 4), SortOrder = Enum.SortOrder.LayoutOrder,
+            }, grid)
+            local function quick(text, order, fn, accent)
+                local btn = make("TextButton", {
+                    BackgroundColor3 = accent and T.accent or T.row, BorderSizePixel = 0, Text = text, Font = FONT_B,
+                    TextSize = 12, TextColor3 = accent and WHITE or T.text, AutoButtonColor = true, LayoutOrder = order,
+                }, grid)
+                round(btn, 8)
+                btn.Activated:Connect(fn)
+                if accent then onAccent(function(c) btn.BackgroundColor3 = c end) end
+            end
+            quick("GO", 1, startRoute, true)
+            quick("STOP", 2, TP.StopNav)
+            quick("+P", 3, addPoint)
+            quick("-P", 4, removeLast)
+            quick("NEAR", 5, function() follow(nil) end)
+            quick("SEL", 6, followSelected)
+            local o, p0
+            makeDraggable(title, function(at)
+                local d = Vector2.new(at.X, at.Y) - o
+                panel.Position = UDim2.new(p0.X.Scale, p0.X.Offset + d.X, p0.Y.Scale, p0.Y.Offset + d.Y)
+                keepOnScreen(panel, panel.AbsoluteSize.X, panel.AbsoluteSize.Y)
+            end, nil, function(at)
+                o = Vector2.new(at.X, at.Y)
+                p0 = panel.Position
+            end)
+        end
+        local function showPanel(v)
+            if v and not panel then buildPanel() end
+            if panel then panel.Visible = v and true or false end
+        end
+
+        Section(pMove, "Walking route")
+        Toggle(pMove, "On-screen walk buttons", "nav_buttons", false, showPanel)
+        Button(pMove, "Add route point here", addPoint)
+        Button(pMove, "Remove last route point", removeLast)
+        Button(pMove, "Clear route", function()
+            TP.StopNav()
+            table.clear(route)
+            store()
+        end, true)
+        Toggle(pMove, "Loop the route", "nav_loop", true)
+        Button(pMove, "Walk the route", startRoute)
+        Section(pMove, "Walk to a target")
+        Slider(pMove, "Stop distance", "nav_stop", 3, 30, 6, 1, " st")
+        Button(pMove, "Follow nearest player", function() follow(nil) end)
+        Button(pMove, "Follow selected player", followSelected)
+        Button(pMove, "Stop walking", TP.StopNav, true)
+    end)()
 
     Section(pTp, "Players")
     Button(pTp, "Teleport to nearest player", TP.Nearest)
@@ -4372,7 +4734,8 @@ do
             { pWorld, "Camera" }, { pWorld, "Lighting" }, { pWorld, "Overlay", "Screen overlay" } } },
         { "Movement", "move", {
             { pMove, "Fly" }, { pMove, "Speed" }, { pMove, "Jump" }, { pMove, "Controls", "Joystick" },
-            { pAim, "Spin", "Spin (anti-aim)" }, { pAim, "Defense" }, { pBots, "Defense", "Bot warning" } } },
+            { pAim, "Spin", "Spin (anti-aim)" }, { pAim, "Defense" }, { pBots, "Defense", "Bot warning" },
+            { pMove, "Walking route" }, { pMove, "Walk to a target" } } },
         { "Teleport", "tp", {
             { pTp, "Point" }, { pTp, "Saved points (this game)", "Saved points" }, { pTp, "Players" },
             { pTp, "Selected player" } } },
@@ -4727,6 +5090,20 @@ end
 Window.ZIndex = 10
 Launcher.ZIndex = 20
 WORLD.Start()
+do
+    local seen = LP:GetAttribute("MoveFlags")
+    Root:Add(LP:GetAttributeChangedSignal("MoveFlags"):Connect(function()
+        local now = LP:GetAttribute("MoveFlags")
+        local rose = type(now) == "number" and now > (seen or 0)
+        seen = now
+        if not rose or not Flags.flag_guard then return end
+        TP.Cancel()
+        for _, flag in ipairs({ "tp_insist", "boost_on", "move_speed_on", "move_fly" }) do
+            if Flags[flag] then setControl(flag, false) end
+        end
+        notify("Server flag " .. now, "Movement cheats switched off, ease up", "bad", 4)
+    end))
+end
 env.DEVILX = { Version = VERSION, Flags = Flags, Unload = Unload }
 env.DEVILX_Unload = Unload
 pcall(CONFIG.Autoload)
