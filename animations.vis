@@ -1,7 +1,7 @@
-print("[DevilX] v9.2 starting...")
+print("[DevilX] v9.5 starting...")
 local function __devilx_main()
 --[[ =====================================================================
-  DevilX v9.2  |  Luau  |  Roblox / Delta (Android first)
+  DevilX v9.5  |  Luau  |  Roblox / Delta (Android first)
   Rework of v5.1: new UI kit, cached configs, pooled ESP, no polling loops.
   Menu: RightShift, or the draggable "D" bubble (touch).
 ===================================================================== ]]
@@ -39,7 +39,7 @@ local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 local PG           = LP:WaitForChild("PlayerGui")
 
-local VERSION     = "9.2"
+local VERSION     = "9.5"
 local CONFIG_FILE = "devilx_config.json"
 local LEGACY_CONFIG = "kgays_config.json"
 
@@ -4422,24 +4422,157 @@ do
                 or Workspace:Raycast(aim + Vector3.yAxis * 3, Vector3.new(0, -14, 0), rp) == nil
         end
 
-        local function compute(c, from, to)
+        local function groundRay(rp, at, depth)
+            return Workspace:Raycast(at, Vector3.new(0, -depth, 0), rp)
+        end
+
+        -- walks the path in 2-stud samples: returns cost and the number of places it cannot be walked
+        local function inspect(list, rp, jump, maxDrop)
+            local cost, bad = 0, 0
+            local first = groundRay(rp, list[1].Position + Vector3.yAxis * 2, 30)
+            local floor = first and first.Position.Y or list[1].Position.Y - 3
+            for i = 2, #list do
+                local a, b = list[i - 1].Position, list[i].Position
+                local flat = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+                local steps = math.max(1, math.ceil(flat.Magnitude / 3))
+                cost = cost + (b - a).Magnitude
+                for k = 1, steps do
+                    local at = a:Lerp(b, k / steps)
+                    local origin = Vector3.new(at.X, floor + jump + 1, at.Z)
+                    local hit = groundRay(rp, origin, jump + 1 + maxDrop)
+                    if not hit then
+                        -- hole, cliff deeper than the limit, or a step higher than a jump
+                        bad = bad + 1
+                        floor = at.Y - 3
+                    else
+                        local rise = hit.Position.Y - floor
+                        if rise > jump then bad = bad + 1 end
+                        cost = cost + (rise > 1.2 and rise * 3 or 0) + (rise < -4 and -rise or 0)
+                        floor = hit.Position.Y
+                    end
+                end
+            end
+            return cost, bad
+        end
+
+        local function direct(c, from, to, extra)
+            local hum = c:FindFirstChildOfClass("Humanoid")
+            local flat = Vector3.new(to.X - from.X, 0, to.Z - from.Z)
+            if not hum or flat.Magnitude < 0.5 or flat.Magnitude > 120 then return false end
             local size = c:GetExtentsSize()
-            local path = PathService:CreatePath({
-                AgentRadius = math.clamp(math.min(size.X, size.Z) / 2, 1, 6),
-                AgentHeight = math.clamp(size.Y, 2, 12),
-                AgentCanJump = true, WaypointSpacing = 5, Costs = { DevilXStuck = 50 },
-            })
-            local ok = pcall(path.ComputeAsync, path, from, to)
-            if ok and path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
+            local jump = math.max(2, hum.UseJumpPower and hum.JumpPower ^ 2 / (2 * Workspace.Gravity) or hum.JumpHeight)
+            local ignore = { c }
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p.Character then ignore[#ignore + 1] = p.Character end
+            end
+            local units = Workspace:FindFirstChild("Units")
+            if units then ignore[#ignore + 1] = units end
+            if extra then ignore[#ignore + 1] = extra end
+            local rp = params()
+            rp.FilterDescendantsInstances = ignore
+            local side = Vector3.yAxis:Cross(flat.Unit) * math.clamp(math.min(size.X, size.Z) / 2, 1, 4)
+            for _, off in ipairs({ 0, 1, -1 }) do
+                if Workspace:Raycast(from + side * off, flat, rp) then return false end
+            end
+            for _, spot in ipairs(spots) do
+                local along = math.clamp((spot - from):Dot(flat.Unit), 0, flat.Magnitude)
+                if (from + flat.Unit * along - spot).Magnitude < 4 then return false end
+            end
+            local _, bad = inspect({ { Position = from }, { Position = to } }, rp, jump, Flags.nav_drop)
+            return bad == 0
+        end
+
+        -- tries several body widths, then detours, and keeps the cheapest walkable path
+        local function compute(c, from, to, quick)
+            local hum = c:FindFirstChildOfClass("Humanoid")
+            if not hum then return end
+            local size = c:GetExtentsSize()
+            local radius = math.clamp(math.min(size.X, size.Z) / 2, 1, 6)
+            local jump = math.max(2, hum.UseJumpPower and hum.JumpPower ^ 2 / (2 * Workspace.Gravity) or hum.JumpHeight)
+            local rp = params()
+            local ignore = { LP.Character, folder }
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p.Character then ignore[#ignore + 1] = p.Character end
+            end
+            local units = Workspace:FindFirstChild("Units")
+            if units then ignore[#ignore + 1] = units end
+            rp.FilterDescendantsInstances = ignore
+
+            local function build(a, b, width)
+                local path = PathService:CreatePath({
+                    AgentRadius = math.clamp(radius * width, 1, 8),
+                    AgentHeight = math.clamp(size.Y, 2, 12),
+                    AgentCanJump = true, WaypointSpacing = 4, Costs = { DevilXStuck = 50 },
+                })
+                local ok = pcall(path.ComputeAsync, path, a, b)
+                if ok and path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
+            end
+
+            local started = os.clock()
+            local best, bestScore, bestBad
+            local function consider(list)
+                if not list or #list < 2 then return end
+                local cost, bad = inspect(list, rp, jump, Flags.nav_drop)
+                local score = cost + bad * 1000
+                if not bestScore or score < bestScore then best, bestScore, bestBad = list, score, bad end
+            end
+            local function snap(v)
+                local hit = groundRay(rp, v + Vector3.yAxis * 60, 160)
+                return hit and hit.Position + Vector3.yAxis * 3
+            end
+
+            for _, width in ipairs({ 1, 1.6, 0.6 }) do
+                consider(build(from, to, width))
+                if bestBad == 0 or os.clock() - started > (quick and 0.15 or 0.5) then break end
+            end
+            local flat = Vector3.new(to.X - from.X, 0, to.Z - from.Z)
+            if not quick and bestBad ~= 0 and flat.Magnitude > 8 then
+                local side = Vector3.yAxis:Cross(flat.Unit)
+                for _, offset in ipairs({ 22, -22 }) do
+                    if os.clock() - started > 0.8 then break end
+                    local via = snap(from:Lerp(to, 0.5) + side * offset)
+                    local head = via and build(from, via, 1)
+                    local tail = head and build(via, to, 1)
+                    if tail then
+                        for i = 2, #tail do head[#head + 1] = tail[i] end
+                        consider(head)
+                        if bestBad == 0 then break end
+                    end
+                end
+            end
+            -- nothing reaches the goal: get as close as possible, then plan again from there
+            if not best then
+                for _, part in ipairs({ 0.75, 0.5, 0.25 }) do
+                    local mid = snap(from:Lerp(to, part))
+                    if mid then consider(build(from, mid, 1)) end
+                    if best then break end
+                end
+            end
+            return best, best ~= nil and bestBad > 0
         end
 
         -- a reaction pauses route/follow; heading is where the walker currently wants to go
         local busy, heading, headingAt, following = false, nil, 0, nil
 
-        -- walks to goalFn() until within stopAt; follow keeps tracking after arrival
-        local function walk(id, goalFn, stopAt, follow, text)
-            local list, index, made, goalAt = nil, 1, 0, nil
+        -- walks to goalFn(); paths are planned in the background so the character never waits for one
+        local function walk(id, goalFn, stopAt, follow, text, through, seed)
+            local list, index, made, goalAt, planning = nil, 1, 0, nil, false
+            local drawnAt = 0
             local checkAt, checkPos, stuck = os.clock() + 1.2, nil, 0
+
+            local function adopt(new, risky, goal, ignore, from)
+                list, goalAt, made, index = new, goal, os.clock(), 2
+                local best = math.huge
+                for i, w in ipairs(new or {}) do
+                    local d = (w.Position - from).Magnitude
+                    if d < best then best, index = d, i + 1 end
+                end
+                local shown = { from }
+                for i = index, #(new or {}) do shown[#shown + 1] = new[i].Position end
+                if not new then shown[2] = goal end
+                draw(shown, goal, new and (risky and text .. " (risky)" or text) or text .. " (no path)", params(ignore))
+            end
+
             while id == token do
                 local c, hum, root = parts()
                 if not c then return false end
@@ -4454,21 +4587,36 @@ do
                 end
                 local rp = params(ignore)
                 local gap = goal - root.Position
-                if Vector3.new(gap.X, 0, gap.Z).Magnitude <= stopAt and math.abs(gap.Y) <= 8 then
+                if Vector3.new(gap.X, 0, gap.Z).Magnitude <= stopAt and math.abs(gap.Y) <= (through and 15 or 8) then
+                    if through then return true end
                     hum:MoveTo(root.Position)
                     if not follow then return true end
                     list, goalAt, checkPos, stuck = nil, nil, nil, 0
                     clearDraw()
                 else
                     local now = os.clock()
-                    if not goalAt or (now - made > 0.8 and (goal - goalAt).Magnitude > 6)
-                        or (list and index > #list and now - made > 0.8) or now - made > 6 then
-                        list, index, made, goalAt = compute(c, root.Position, goal), 2, os.clock(), goal
-                        if id ~= token then return false end
-                        local shown = { root.Position }
-                        for _, w in ipairs(list or {}) do shown[#shown + 1] = w.Position end
-                        if not list then shown[2] = goal end
-                        draw(shown, goal, list and text or text .. " (no path)", params(ignore))
+                    if seed then
+                        if seed.list then adopt(seed.list, seed.risky, goal, ignore, root.Position) end
+                        seed = nil
+                    end
+                    local straight = follow and direct(c, root.Position, goal, ignore)
+                    if straight then
+                        list, goalAt = nil, nil
+                        if now - drawnAt > 0.4 then
+                            drawnAt = now
+                            draw({ root.Position, goal }, goal, text, params(ignore))
+                        end
+                    end
+                    if not straight and not planning and (not goalAt or (now - made > (follow and 0.4 or 0.8) and (goal - goalAt).Magnitude > 6)
+                        or (list and index > #list and now - made > 0.8) or now - made > 12) then
+                        planning = true
+                        task.spawn(function()
+                            local ok, new, risky = pcall(compute, c, root.Position, goal, follow)
+                            planning = false
+                            if id == token and root.Parent and not busy and not (follow and direct(c, root.Position, goal, ignore)) then
+                                adopt(ok and new or nil, ok and risky, goal, ignore, root.Position)
+                            end
+                        end)
                     end
                     local w = list and list[index]
                     while w do
@@ -4477,7 +4625,7 @@ do
                         index = index + 1
                         w = list[index]
                     end
-                    local aim = w and w.Position or steer(root, goal, rp)
+                    local aim = straight and goal or w and w.Position or steer(root, goal, rp)
                     hum:MoveTo(aim)
                     if w and w.Action ~= Enum.PathWaypointAction.Jump and now - made > 1.5
                         and broken(root, aim, rp) and not shouldJump(hum, root, aim, rp) then
@@ -4533,12 +4681,27 @@ do
             end
             task.spawn(function()
                 local i, done, failed = first, 0, 0
+                local ahead = {}
                 while id == token and #route > 0 do
                     i = (i - 1) % #route + 1
-                    local point = route[i]
-                    if walk(id, function() return point end, 3, false, "Point " .. i) then
+                    local point, after = route[i], i % #route + 1
+                    local final = not Flags.nav_loop and done >= #route - 1
+                    local pause = Flags.nav_wait and waits[i] or 0
+                    local through = pause <= 0 and not final
+                    local seed = ahead[i]
+                    ahead = {}
+                    -- plan the next leg while walking this one
+                    if not final and route[after] and LP.Character then
+                        local c, nextPoint = LP.Character, route[after]
+                        task.spawn(function()
+                            local ok, list, risky = pcall(compute, c, point, nextPoint)
+                            if ok then ahead[after] = { list = list, risky = risky } end
+                        end)
+                    end
+                    if walk(id, function() return point end, through and Flags.nav_pass or 3, false,
+                        "Point " .. i, through, seed) then
                         failed = 0
-                        local left = Flags.nav_wait and waits[i] or 0
+                        local left = pause
                         while left > 0 and id == token do
                             local dt = task.wait(0.1)
                             if not busy then left = left - dt end
@@ -4549,7 +4712,7 @@ do
                     end
                     i, done = i + 1, done + 1
                     if failed >= 3 or (not Flags.nav_loop and done >= #route) then break end
-                    task.wait(0.1)
+                    task.wait()
                 end
                 if id == token then
                     clearDraw()
@@ -4613,7 +4776,7 @@ do
 
         -- reactions: flee / come near / go around, separately for bots and players
         local engaged, side, thinking = nil, 1, false
-        local path, pathIndex, pathAt = nil, 2, 0
+        local path, pathIndex, pathAt, pathBusy = nil, 2, 0, false
         local nextAt, lastPos, lastCheck = 0, nil, 0
 
         local function flatDist(a, b)
@@ -4717,17 +4880,24 @@ do
                     hum:MoveTo(root.Position)
                     return
                 end
-                if now - pathAt > 1 or not path then
-                    pathAt, pathIndex = now, 2
-                    path = compute(c, root.Position, t.pos) or {}
-                    if not Flags.react_on then return end
+                local straight = direct(c, root.Position, t.pos, t.model)
+                if straight then
+                    path = nil
+                elseif not pathBusy and (now - pathAt > 0.6 or not path) then
+                    pathAt, pathBusy = now, true
+                    local wanted = t.model
+                    task.spawn(function()
+                        local ok, new = pcall(compute, c, root.Position, t.pos, true)
+                        pathBusy = false
+                        if ok and engaged == wanted then path, pathIndex = new, 2 end
+                    end)
                 end
-                local w = path[pathIndex]
+                local w = path and path[pathIndex]
                 while w and flatDist(w.Position, root.Position) <= 3 do
                     pathIndex = pathIndex + 1
                     w = path[pathIndex]
                 end
-                aim = w and w.Position or steer(root, t.pos, rp)
+                aim = straight and t.pos or w and w.Position or steer(root, t.pos, rp)
                 if w and w.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
             elseif t.act == "around" then
                 local tangent = Vector3.yAxis:Cross(away)
@@ -4918,6 +5088,8 @@ do
         Button(pMove, "Record route (start / stop)", record)
         Slider(pMove, "Record spacing", "nav_gap", 4, 40, 12, 1, " st")
         Toggle(pMove, "Wait at points", "nav_wait", true)
+        Slider(pMove, "Pass radius", "nav_pass", 3, 20, 7, 1, " st")
+        Slider(pMove, "Max drop", "nav_drop", 4, 60, 20, 2, " st")
         Slider(pMove, "Stuck after", "nav_stuck", 1, 6, 2, 1, " s")
         Button(pMove, "Forget stuck spots", function()
             table.clear(spots)
